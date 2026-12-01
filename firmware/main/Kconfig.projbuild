@@ -1,0 +1,37 @@
+menu "ESP32_BACnetIP"
+
+    config BACNET_DEVICE_INSTANCE
+        int "BACnet Device object instance (0..4194302)"
+        range 0 4194302
+        default 260001
+        help
+            The Device object instance number this node reports in I-Am and in
+            Object_Identifier. Must be unique on the internetwork.
+
+    config BACNET_DEVICE_NAME
+        string "BACnet Device Object_Name"
+        default "ESP32-BACnetIP"
+
+    config BACNET_VENDOR_ID
+        int "BACnet Vendor Identifier"
+        range 0 65535
+        default 0
+        help
+            ASHRAE-assigned vendor id. 0 is a placeholder for bench testing.
+
+    config BACNET_UDP_PORT
+        int "BACnet/IP UDP port"
+        range 1 65535
+        default 47808
+        help
+            47808 (0xBAC0) is the BACnet/IP default.
+
+    config BACNET_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "bacnet-lab"
+
+    config BACNET_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+endmenu

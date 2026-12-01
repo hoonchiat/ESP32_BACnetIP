@@ -1,0 +1,6 @@
+# Managed component dependencies (pulled by the IDF Component Manager).
+# The BACnet/IP stack is implemented from scratch (in-house `bacnet` component);
+# Wi-Fi/lwIP/NVS are part of ESP-IDF, so no third-party/GPL dependency is needed.
+dependencies:
+  idf:
+    version: ">=5.2.0"

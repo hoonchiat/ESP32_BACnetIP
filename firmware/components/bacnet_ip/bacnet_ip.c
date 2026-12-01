@@ -1,0 +1,205 @@
+/*
+ * bacnet_ip.c — Wi-Fi station + BACnet/IP UDP transport (ESP32). See header.
+ */
+#include "bacnet_ip.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_log.h"
+#include "nvs_flash.h"
+#include <string.h>
+
+#include "lwip/sockets.h"
+
+#include "bacnet_bvlc.h"
+#include "bacnet_npdu.h"
+#include "bacnet_apdu.h"
+
+#define TAG "bacnet_ip"
+
+#define WIFI_CONNECTED_BIT BIT0
+#define BACNET_RX_BUF      1500      /* one UDP datagram (BACnet/IP MTU class) */
+
+static EventGroupHandle_t s_wifi_events;
+static bacnet_device_info_t s_dev;
+static int       s_sock = -1;
+static uint16_t  s_port;
+static uint32_t  s_bcast_addr;       /* network-order IPv4 broadcast of our subnet */
+
+/* ---- Wi-Fi ---------------------------------------------------------------- */
+
+static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)data;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        ESP_LOGW(TAG, "Wi-Fi disconnected, retrying");
+        xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        /* subnet broadcast = ip | ~netmask (all in network order via esp_ip4) */
+        uint32_t ip   = e->ip_info.ip.addr;
+        uint32_t mask = e->ip_info.netmask.addr;
+        s_bcast_addr = ip | ~mask;
+        ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&e->ip_info.ip));
+        xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
+    }
+}
+
+static int wifi_start(const char *ssid, const char *pass)
+{
+    s_wifi_events = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&ic));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                        wifi_evt, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                        wifi_evt, NULL, NULL));
+
+    wifi_config_t wc = {0};
+    strncpy((char *)wc.sta.ssid, ssid ? ssid : "", sizeof(wc.sta.ssid) - 1);
+    strncpy((char *)wc.sta.password, pass ? pass : "", sizeof(wc.sta.password) - 1);
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "Wi-Fi station starting, SSID=%s", ssid ? ssid : "(none)");
+    xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+    return 0;
+}
+
+/* ---- UDP + dispatch ------------------------------------------------------- */
+
+static void send_to(uint32_t ip_net, uint16_t port, const uint8_t *buf, size_t n)
+{
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = ip_net;
+    to.sin_port = htons(port);
+    sendto(s_sock, buf, n, 0, (struct sockaddr *)&to, sizeof(to));
+}
+
+/* Build an I-Am NPDU and broadcast it (Original-Broadcast). */
+static void broadcast_iam(void)
+{
+    uint8_t apdu[32];
+    int an = bacnet_apdu_encode_iam(&s_dev, apdu, sizeof apdu);
+    if (an <= 0) return;
+    uint8_t npdu[48];
+    int nn = npdu_encode(npdu, sizeof npdu, false, NULL, apdu, (uint16_t)an);
+    if (nn <= 0) return;
+    uint8_t out[64];
+    int on = bvlc_encode_npdu(out, sizeof out, BVLC_ORIGINAL_BROADCAST, npdu, (uint16_t)nn);
+    if (on <= 0) return;
+    send_to(s_bcast_addr, s_port, out, (size_t)on);
+}
+
+static void handle_npdu(const uint8_t *npdu, uint16_t npdu_len,
+                        uint32_t from_ip, uint16_t from_port)
+{
+    npdu_decoded_t nd;
+    if (npdu_decode(npdu, npdu_len, &nd) != 0) return;
+    if (nd.network_message || !nd.apdu) return;      /* not an APDU for us */
+
+    uint8_t apdu[64];
+    int an = bacnet_apdu_discovery(nd.apdu, nd.apdu_len, &s_dev, apdu, sizeof apdu);
+    if (an <= 0) return;                             /* Phase 1: only I-Am replies */
+
+    /* I-Am is broadcast per the standard so other nodes/BBMDs learn us. */
+    uint8_t npv[80];
+    int nn = npdu_encode(npv, sizeof npv, false, NULL, apdu, (uint16_t)an);
+    if (nn <= 0) return;
+    uint8_t out[96];
+    int on = bvlc_encode_npdu(out, sizeof out, BVLC_ORIGINAL_BROADCAST, npv, (uint16_t)nn);
+    if (on > 0) send_to(s_bcast_addr, s_port, out, (size_t)on);
+    (void)from_ip; (void)from_port;
+}
+
+static void rx_task(void *arg)
+{
+    (void)arg;
+    uint8_t rx[BACNET_RX_BUF];
+    broadcast_iam();                                 /* announce at power-up */
+
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int n = recvfrom(s_sock, rx, sizeof(rx), 0, (struct sockaddr *)&from, &fl);
+        if (n < BVLC_HEADER_LEN) continue;
+
+        bvlc_decoded_t bv;
+        if (bvlc_decode(rx, (size_t)n, &bv) != 0) continue;
+
+        switch (bv.function) {
+        case BVLC_ORIGINAL_UNICAST:
+        case BVLC_ORIGINAL_BROADCAST:
+            if (bv.npdu) handle_npdu(bv.npdu, bv.npdu_len,
+                                     from.sin_addr.s_addr, ntohs(from.sin_port));
+            break;
+        case BVLC_FORWARDED_NPDU:
+            if (bv.npdu) handle_npdu(bv.npdu, bv.npdu_len,
+                                     from.sin_addr.s_addr, ntohs(from.sin_port));
+            break;
+        default:
+            /* BBMD/FD management: not a BBMD — ignore in Phase 1. */
+            break;
+        }
+    }
+}
+
+int bacnet_ip_start(const bacnet_ip_config_t *cfg)
+{
+    if (!cfg) return -1;
+
+    esp_err_t nv = nvs_flash_init();
+    if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    }
+
+    s_dev.device_instance = cfg->device_instance;
+    s_dev.device_name     = cfg->device_name;
+    s_dev.vendor_id       = cfg->vendor_id;
+    s_dev.max_apdu        = 1476;
+    s_dev.segmentation    = BACNET_SEGMENTATION_NONE;
+    s_port                = cfg->udp_port ? cfg->udp_port : 47808;
+
+    wifi_start(cfg->wifi_ssid, cfg->wifi_password);
+
+    s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s_sock < 0) { ESP_LOGE(TAG, "socket() failed"); return -1; }
+    int yes = 1;
+    setsockopt(s_sock, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+    setsockopt(s_sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in bind_addr = {0};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind_addr.sin_port = htons(s_port);
+    if (bind(s_sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+        ESP_LOGE(TAG, "bind(:%u) failed", s_port);
+        close(s_sock);
+        s_sock = -1;
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "BACnet/IP up: device=%lu port=%u vendor=%u",
+             (unsigned long)s_dev.device_instance, s_port, s_dev.vendor_id);
+
+    if (xTaskCreate(rx_task, "bacnet_ip", 4096, NULL, 6, NULL) != pdPASS) {
+        close(s_sock);
+        s_sock = -1;
+        return -1;
+    }
+    return 0;
+}

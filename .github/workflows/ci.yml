@@ -1,0 +1,16 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + run host unit tests
+        run: make -C firmware/test/host test
+      # Host suite gates the pure protocol core (BVLC, NPDU, APDU tag codec, and
+      # the Phase-1 Who-Is/I-Am discovery). The ESP32-C6 device image is compiled
+      # separately in esp-build.yml.
