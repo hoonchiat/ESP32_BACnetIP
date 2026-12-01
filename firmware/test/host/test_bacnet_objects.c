@@ -88,7 +88,7 @@ int main(void)
     /* ---- ReadProperty ---- */
     n = rp(out, 1, BACNET_OBJ_ANALOG_INPUT, 0, 85, -1);
     uint8_t resp[600];
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     off = rp_val_off(resp, n);
     CHECK(n > 0 && resp[0] == 0x30 && resp[2] == 12 && off > 0 && resp[off] == 0x44, "RP AI-0 PV -> REAL");
     float rv; bacnet_decode_real(resp + off + 1, 4, &rv);
@@ -96,26 +96,26 @@ int main(void)
 
     /* Protocol_Revision == 23 */
     n = rp(out, 2, BACNET_OBJ_DEVICE, 260001, 139, -1);
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     uint8_t want_rev[] = { 0x3E, 0x21, 0x17, 0x3F };
     CHECK(n > 0 && resp[0] == 0x30 && contains(resp, n, want_rev, 4), "RP Device Protocol_Revision == 23");
 
     /* Object_List count == 37 (device + 36) */
     n = rp(out, 3, BACNET_OBJ_DEVICE, 260001, 76, 0);
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     uint8_t want_cnt[] = { 0x3E, 0x21, 0x25, 0x3F };   /* unsigned 37 = 0x25 */
     CHECK(n > 0 && contains(resp, n, want_cnt, 4), "Object_List count == 37");
 
     /* RP of a binary PV -> ENUMERATED */
     io->set(BACNET_OBJ_BINARY_VALUE, 1, 1.0f);
     n = rp(out, 4, BACNET_OBJ_BINARY_VALUE, 1, 85, -1);
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     off = rp_val_off(resp, n);
     CHECK(off > 0 && resp[off] == 0x91 && resp[off + 1] == 0x01, "RP BV-1 PV -> ENUM active(1)");
 
     /* RP unknown object -> Error */
     n = rp(out, 5, BACNET_OBJ_ANALOG_INPUT, 99, 85, -1);
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n > 0 && resp[0] == 0x50, "RP unknown object -> Error");
 
     /* ---- WriteProperty (value) ---- */
@@ -124,7 +124,7 @@ int main(void)
     m += ctx_objid(wp + m, 0, BACNET_OBJ_ANALOG_VALUE, 2);
     m += bacnet_encode_context_unsigned(wp + m, 1, 85);
     wp[m++] = 0x3E; m += bacnet_encode_real(wp + m, 21.5f); wp[m++] = 0x3F;
-    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n == 3 && resp[0] == 0x20 && resp[2] == 15, "WP AV-2 -> SimpleACK");
     CHECK(bacnet_objects_effective(BACNET_OBJ_ANALOG_VALUE, 2, &e) && fabsf(e - 21.5f) < 0.01f,
           "WP AV-2 applied 21.5");
@@ -136,13 +136,13 @@ int main(void)
     m += bacnet_encode_context_unsigned(wp + m, 1, 85);
     wp[m++] = 0x3E; m += bacnet_encode_real(wp + m, 55.0f); wp[m++] = 0x3F;
     m += bacnet_encode_context_unsigned(wp + m, 4, 10);          /* priority 10 */
-    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n == 3 && resp[0] == 0x20, "WP AO-1 @prio10 -> SimpleACK");
     CHECK(bacnet_objects_effective(BACNET_OBJ_ANALOG_OUTPUT, 1, &e) && fabsf(e - 55.0f) < 0.01f,
           "AO-1 effective = 55");
     /* RP Priority_Array index 10 -> REAL 55 */
     n = rp(out, 8, BACNET_OBJ_ANALOG_OUTPUT, 1, 87, 10);
-    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     off = rp_val_off(resp, n);
     CHECK(off > 0 && resp[off] == 0x44, "RP AO-1 Priority_Array[10] -> REAL");
     bacnet_decode_real(resp + off + 1, 4, &rv);
@@ -155,7 +155,7 @@ int main(void)
     m += bacnet_encode_context_unsigned(wp + m, 1, 85);
     wp[m++] = 0x3E; wp[m++] = 0x00 /* NULL */; wp[m++] = 0x3F;
     m += bacnet_encode_context_unsigned(wp + m, 4, 10);
-    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n == 3 && resp[0] == 0x20, "WP AO-1 NULL@prio10 -> SimpleACK (relinquish)");
     CHECK(bacnet_objects_effective(BACNET_OBJ_ANALOG_OUTPUT, 1, &e) && fabsf(e - 0.0f) < 0.01f,
           "AO-1 effective back to relinquish-default 0");
@@ -166,7 +166,7 @@ int main(void)
     m += ctx_objid(wp + m, 0, BACNET_OBJ_BINARY_INPUT, 0);
     m += bacnet_encode_context_unsigned(wp + m, 1, 85);
     wp[m++] = 0x3E; m += bacnet_encode_enumerated(wp + m, 1); wp[m++] = 0x3F;
-    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n > 0 && resp[0] == 0x50, "WP BI-0 (read-only) -> Error");
 
     /* ---- ReadPropertyMultiple (Device Protocol_Revision) ---- */
@@ -176,7 +176,7 @@ int main(void)
     rpm[m++] = 0x1E;                                   /* [1] opening */
     m += bacnet_encode_context_unsigned(rpm + m, 0, 139);
     rpm[m++] = 0x1F;                                   /* [1] closing */
-    n = bacnet_apdu_process(rpm, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(rpm, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     uint8_t want_rpm[] = { 0x4E, 0x21, 0x17, 0x4F };   /* [4] value wrapper, Unsigned 23 */
     CHECK(n > 0 && resp[0] == 0x30 && resp[2] == 14 && contains(resp, n, want_rpm, 4),
           "RPM Device Protocol_Revision -> 23");
@@ -188,7 +188,7 @@ int main(void)
     rpm[m++] = 0x1E;
     m += bacnet_encode_context_unsigned(rpm + m, 0, 8 /* ALL */);
     rpm[m++] = 0x1F;
-    n = bacnet_apdu_process(rpm, (uint16_t)m, &DEV, io, resp, sizeof resp);
+    n = bacnet_apdu_process(rpm, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     /* expect the priority-array property id (87) to appear as a [2] result tag */
     uint8_t want_pa[] = { 0x29, 0x57 };   /* ctx[2] unsigned 87 */
     CHECK(n > 0 && resp[2] == 14 && contains(resp, n, want_pa, 2), "RPM ALL includes Priority_Array");

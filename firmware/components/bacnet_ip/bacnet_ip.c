@@ -10,6 +10,8 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 #include <string.h>
 
@@ -28,6 +30,7 @@
 static EventGroupHandle_t s_wifi_events;
 static bacnet_device_info_t s_dev;
 static const bacnet_object_io_t *s_io;    /* object server vtable */
+static bacnet_runtime_t s_rt;             /* DCC comms state + reinit request */
 static int       s_sock = -1;
 static uint16_t  s_port;
 static uint32_t  s_bcast_addr;       /* network-order IPv4 broadcast of our subnet */
@@ -116,7 +119,7 @@ static void handle_npdu(const uint8_t *npdu, uint16_t npdu_len,
     /* Static buffers (single rx task, not reentrant): an RPM-ALL response can
      * approach the 1476-octet APDU limit. */
     static uint8_t apdu[1476];
-    int an = bacnet_apdu_process(nd.apdu, nd.apdu_len, &s_dev, s_io, apdu, sizeof apdu);
+    int an = bacnet_apdu_process(nd.apdu, nd.apdu_len, &s_dev, s_io, &s_rt, apdu, sizeof apdu);
     if (an <= 0) return;
 
     /* An unconfirmed response is an I-Am -> broadcast so peers/BBMDs learn us;
@@ -135,35 +138,55 @@ static void handle_npdu(const uint8_t *npdu, uint16_t npdu_len,
     else           send_to(from_ip, from_port, out, (size_t)on);
 }
 
+/* DeviceCommunicationControl timed re-enable: called ~once per second. */
+static void tick_dcc(void)
+{
+    if (s_rt.comms_state != BACNET_COMMS_ENABLED && s_rt.comms_timer_s > 0) {
+        if (--s_rt.comms_timer_s == 0) {
+            s_rt.comms_state = BACNET_COMMS_ENABLED;
+            ESP_LOGI(TAG, "communication re-enabled (DCC timer expired)");
+        }
+    }
+}
+
 static void rx_task(void *arg)
 {
     (void)arg;
     uint8_t rx[BACNET_RX_BUF];
     broadcast_iam();                                 /* announce at power-up */
 
+    int64_t last_sec = esp_timer_get_time();
+
     for (;;) {
         struct sockaddr_in from;
         socklen_t fl = sizeof(from);
         int n = recvfrom(s_sock, rx, sizeof(rx), 0, (struct sockaddr *)&from, &fl);
-        if (n < BVLC_HEADER_LEN) continue;
 
-        bvlc_decoded_t bv;
-        if (bvlc_decode(rx, (size_t)n, &bv) != 0) continue;
-
-        switch (bv.function) {
-        case BVLC_ORIGINAL_UNICAST:
-        case BVLC_ORIGINAL_BROADCAST:
-            if (bv.npdu) handle_npdu(bv.npdu, bv.npdu_len,
-                                     from.sin_addr.s_addr, ntohs(from.sin_port));
-            break;
-        case BVLC_FORWARDED_NPDU:
-            if (bv.npdu) handle_npdu(bv.npdu, bv.npdu_len,
-                                     from.sin_addr.s_addr, ntohs(from.sin_port));
-            break;
-        default:
-            /* BBMD/FD management: not a BBMD — ignore in Phase 1. */
-            break;
+        if (n >= BVLC_HEADER_LEN) {
+            bvlc_decoded_t bv;
+            if (bvlc_decode(rx, (size_t)n, &bv) == 0) {
+                switch (bv.function) {
+                case BVLC_ORIGINAL_UNICAST:
+                case BVLC_ORIGINAL_BROADCAST:
+                case BVLC_FORWARDED_NPDU:
+                    if (bv.npdu) handle_npdu(bv.npdu, bv.npdu_len,
+                                             from.sin_addr.s_addr, ntohs(from.sin_port));
+                    break;
+                default:
+                    /* BBMD/FD management: not a BBMD — ignore. */
+                    break;
+                }
+                if (s_rt.reinit_request) {           /* ReinitializeDevice cold/warm */
+                    ESP_LOGW(TAG, "ReinitializeDevice -> restart");
+                    vTaskDelay(pdMS_TO_TICKS(50));   /* let the SimpleACK flush */
+                    esp_restart();
+                }
+            }
         }
+        /* recvfrom returns <0 on the 1 s timeout (SO_RCVTIMEO); tick the DCC
+         * timer about once per second regardless of traffic. */
+        int64_t now = esp_timer_get_time();
+        if (now - last_sec >= 1000000) { last_sec = now; tick_dcc(); }
     }
 }
 
@@ -194,6 +217,8 @@ int bacnet_ip_start(const bacnet_ip_config_t *cfg)
     int yes = 1;
     setsockopt(s_sock, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
     setsockopt(s_sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct timeval rcv_to = { .tv_sec = 1, .tv_usec = 0 };   /* for the DCC tick */
+    setsockopt(s_sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
 
     struct sockaddr_in bind_addr = {0};
     bind_addr.sin_family = AF_INET;

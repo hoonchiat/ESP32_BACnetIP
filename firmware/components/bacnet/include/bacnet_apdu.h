@@ -43,11 +43,19 @@ enum {
     BACNET_UNCONF_WHO_IS  = 8,
 };
 
-/* Confirmed service choices handled in Phase 2. */
+/* Confirmed service choices handled in Phases 2-3. */
 enum {
     BACNET_CONF_READ_PROPERTY          = 12,
     BACNET_CONF_READ_PROPERTY_MULTIPLE = 14,
     BACNET_CONF_WRITE_PROPERTY         = 15,
+    BACNET_CONF_DEVICE_COMM_CONTROL    = 17,
+    BACNET_CONF_REINITIALIZE_DEVICE    = 20,
+};
+
+/* Unconfirmed services also handled in Phase 3. */
+enum {
+    BACNET_UNCONF_TIME_SYNC     = 6,
+    BACNET_UNCONF_UTC_TIME_SYNC = 9,
 };
 
 /* Segmentation-supported enumeration. */
@@ -80,6 +88,21 @@ typedef struct {
     uint16_t    max_apdu;          /* Max_APDU_Length_Accepted, e.g. 1476 */
     uint8_t     segmentation;      /* BACNET_SEGMENTATION_* (NONE for this device) */
 } bacnet_device_info_t;
+
+/* DeviceCommunicationControl state, carried across requests (owned by caller).
+ * comms_state: 0 enabled, 1 disabled, 2 disable-initiation. comms_timer_s counts
+ * down a timed disable (0 = indefinite). reinit_request is set when an accepted
+ * ReinitializeDevice asks for a (cold/warm) restart. */
+enum {
+    BACNET_COMMS_ENABLED            = 0,
+    BACNET_COMMS_DISABLED           = 1,
+    BACNET_COMMS_DISABLE_INITIATION = 2,
+};
+typedef struct {
+    int      comms_state;
+    uint32_t comms_timer_s;
+    bool     reinit_request;
+} bacnet_runtime_t;
 
 /*
  * Object-access seam, implemented by the point store (bacnet_objects).
@@ -115,15 +138,21 @@ int bacnet_apdu_discovery(const uint8_t *apdu, uint16_t len,
 int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev,
                            uint8_t *out, uint16_t out_cap);
 
-/* ---- Phase 2 object server ----------------------------------------------- */
+/* ---- Phase 2-3 server ----------------------------------------------------- */
 /* Process one received APDU. Writes a response APDU to `out` and returns its
- * length, or 0 when no response is warranted. The response to a Who-Is is an
- * I-Am (unconfirmed — the caller broadcasts it); confirmed requests yield a
- * Complex-ACK / Simple-ACK / Error / Reject (the caller unicasts to the sender).
+ * length, or 0 when no response is warranted. The response to a Who-Is / Who-Has
+ * is an unconfirmed I-Am / I-Have (the caller broadcasts it); confirmed requests
+ * yield a Complex-ACK / Simple-ACK / Error / Reject (unicast to the sender).
+ *
+ * `rt` (may be NULL) carries DeviceCommunicationControl state across calls and
+ * flags a ReinitializeDevice restart; when comms are disabled only DCC/RD are
+ * answered and all initiation (I-Am/I-Have) is suppressed. TimeSync/UTCTimeSync
+ * are accepted (no reply). Phase 3 services: DCC, ReinitializeDevice, Who-Has.
  */
 int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
                         const bacnet_device_info_t *dev,
                         const bacnet_object_io_t *io,
+                        bacnet_runtime_t *rt,
                         uint8_t *out, uint16_t out_cap);
 
 #ifdef __cplusplus

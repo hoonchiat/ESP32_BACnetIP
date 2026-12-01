@@ -29,10 +29,16 @@
 
 /* Services. */
 #define SVC_I_AM           0
+#define SVC_I_HAVE         1
+#define SVC_TIME_SYNC      6
+#define SVC_WHO_HAS        7
 #define SVC_WHO_IS         8
+#define SVC_UTC_TIME_SYNC  9
 #define SVC_READ_PROPERTY  12
 #define SVC_READ_PROP_MULT 14
 #define SVC_WRITE_PROPERTY 15
+#define SVC_DCC            17   /* DeviceCommunicationControl */
+#define SVC_RD             20   /* ReinitializeDevice         */
 
 /* Property identifiers (clause 21). */
 #define PROP_ACKED_TRANSITIONS 0
@@ -84,6 +90,7 @@
 #define ECODE_WRITE_ACCESS_DENIED 40
 #define ECODE_INVALID_ARRAY_INDEX 42
 #define ECODE_INVALID_DATA_TYPE   9
+#define ECODE_OPT_NOT_SUPPORTED   45
 #define REJECT_UNRECOGNIZED_SERVICE 9
 
 #define OPENING_TAG(n) (uint8_t)(((n) << 4) | 0x0E)
@@ -235,7 +242,10 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
         case PROP_PROTO_SERVICES: {
             uint8_t b[5] = {0};        /* 40-bit BACnetServicesSupported */
             set_bit(b, 12); set_bit(b, 14); set_bit(b, 15);   /* RP / RPM / WP */
-            set_bit(b, 26); set_bit(b, 34);                   /* i-Am / who-Is */
+            set_bit(b, 17); set_bit(b, 20);                   /* DCC / ReinitializeDevice */
+            set_bit(b, 26); set_bit(b, 27);                   /* i-Am / i-Have */
+            set_bit(b, 32); set_bit(b, 33); set_bit(b, 34);   /* timeSync / who-Has / who-Is */
+            set_bit(b, 36);                                   /* utcTimeSync */
             return bacnet_encode_bitstring(v, b, 40);
         }
         case PROP_PROTO_OBJ_TYPES: {
@@ -554,6 +564,114 @@ static int handle_write_property(const uint8_t *p, int rem, uint8_t invoke,
     return n;
 }
 
+/* ---- Phase 3: device management ------------------------------------------ */
+
+static int handle_dcc(const uint8_t *p, int rem, uint8_t invoke,
+                      bacnet_runtime_t *rt, uint8_t *out)
+{
+    /* DeviceCommunicationControl: [0] time-duration (minutes, opt),
+     * [1] enable-disable, [2] password (char string, opt). */
+    uint32_t duration = 0; int32_t endis = -1;
+    while (rem > 0) {
+        uint8_t tn; bool ctx; uint32_t lvt;
+        int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+        if (c <= 0 || !ctx) break;
+        if (tn == 0)       bacnet_decode_unsigned(p + c, rem - c, lvt, &duration);
+        else if (tn == 1) { uint32_t e = 0; bacnet_decode_unsigned(p + c, rem - c, lvt, &e); endis = (int32_t)e; }
+        /* tn == 2 (password) accepted without a configured password */
+        p += c + lvt; rem -= c + lvt;
+    }
+    if (endis < 0 || endis > 2)
+        return error_pdu(out, SVC_DCC, invoke, ECLASS_SERVICES, ECODE_OTHER);
+    if (rt) { rt->comms_state = (int)endis; rt->comms_timer_s = duration * 60; }
+    int n = 0; out[n++] = PDU_SIMPLE_ACK; out[n++] = invoke; out[n++] = SVC_DCC;
+    return n;
+}
+
+static int handle_rd(const uint8_t *p, int rem, uint8_t invoke,
+                     bacnet_runtime_t *rt, uint8_t *out)
+{
+    /* ReinitializeDevice: [0] reinitialized-state, [1] password (opt). */
+    uint8_t tn; bool ctx; uint32_t lvt, state = 0xFFFF;
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c > 0 && ctx && tn == 0) bacnet_decode_unsigned(p + c, rem - c, lvt, &state);
+    if (state == 0 || state == 1) {                 /* coldstart / warmstart */
+        if (rt) rt->reinit_request = true;
+        int n = 0; out[n++] = PDU_SIMPLE_ACK; out[n++] = invoke; out[n++] = SVC_RD;
+        return n;
+    }
+    return error_pdu(out, SVC_RD, invoke, ECLASS_DEVICE, ECODE_OPT_NOT_SUPPORTED);
+}
+
+/* Compare an object name to a BACnet char-string body (chars, no encoding octet). */
+static bool name_eq(const char *name, const uint8_t *chars, uint32_t len)
+{
+    if (!name) return false;
+    if (strlen(name) != len) return false;
+    return memcmp(name, chars, len) == 0;
+}
+
+static int handle_who_has(const uint8_t *p, int rem,
+                          const bacnet_device_info_t *dev,
+                          const bacnet_object_io_t *io, uint8_t *out, uint16_t out_cap)
+{
+    uint8_t tn; bool ctx; uint32_t lvt;
+    uint32_t lo = 0, hi = 0; bool have_range = false;
+
+    /* optional device-instance range [0]/[1] */
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c > 0 && ctx && tn == 0) {
+        if (bacnet_decode_unsigned(p + c, rem - c, lvt, &lo) < 0) return 0;
+        p += c + lvt; rem -= c + lvt;
+        c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+        if (c > 0 && ctx && tn == 1) {
+            if (bacnet_decode_unsigned(p + c, rem - c, lvt, &hi) < 0) return 0;
+            p += c + lvt; rem -= c + lvt; have_range = true;
+        }
+    }
+    if (have_range && (dev->device_instance < lo || dev->device_instance > hi)) return 0;
+
+    /* object: [2] object-id OR [3] object-name */
+    c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || !ctx) return 0;
+    uint16_t ftype = 0; uint32_t finst = 0; const char *fname = NULL; bool found = false;
+
+    if (tn == 2) {
+        if (bacnet_decode_object_id(p + c, rem - c, &ftype, &finst) < 0) return 0;
+        if (ftype == BACNET_OBJ_DEVICE && finst == dev->device_instance) {
+            fname = dev->device_name; found = true;
+        } else {
+            const char *nm; bool w; uint16_t u, ns;
+            if (io->info(ftype, finst, &nm, &w, &u, &ns)) { fname = nm; found = true; }
+        }
+    } else if (tn == 3) {
+        const uint8_t *s = p + c; uint32_t slen = lvt;
+        if (slen < 1 || (uint32_t)(rem - c) < slen) return 0;
+        if (name_eq(dev->device_name, s + 1, slen - 1)) {
+            ftype = BACNET_OBJ_DEVICE; finst = dev->device_instance; fname = dev->device_name; found = true;
+        } else {
+            uint32_t cnt = io->count();
+            for (uint32_t k = 0; k < cnt && !found; ++k) {
+                uint16_t t; uint32_t i2; const char *nm; bool w; uint16_t u, ns;
+                if (io->at(k, &t, &i2) && io->info(t, i2, &nm, &w, &u, &ns) &&
+                    name_eq(nm, s + 1, slen - 1)) {
+                    ftype = t; finst = i2; fname = nm; found = true;
+                }
+            }
+        }
+    } else return 0;
+
+    if (!found) return 0;
+
+    /* I-Have: device-id, object-id, object-name (application-tagged). */
+    int n = 0;
+    out[n++] = PDU_UNCONFIRMED; out[n++] = SVC_I_HAVE;
+    n += bacnet_encode_object_id(out + n, BACNET_OBJ_DEVICE, dev->device_instance);
+    n += bacnet_encode_object_id(out + n, ftype, finst);
+    n += bacnet_encode_character_string(out + n, (size_t)(out_cap - n), fname ? fname : "");
+    return n;
+}
+
 /* ---- Phase 1 helpers (retained) ------------------------------------------ */
 int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev, uint8_t *out, uint16_t out_cap)
 {
@@ -598,15 +716,26 @@ int bacnet_apdu_discovery(const uint8_t *apdu, uint16_t len,
 int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
                         const bacnet_device_info_t *dev,
                         const bacnet_object_io_t *io,
+                        bacnet_runtime_t *rt,
                         uint8_t *out, uint16_t out_cap)
 {
     if (!apdu || !dev || !io || len < 2) return 0;
     uint8_t pdu = (uint8_t)(apdu[0] & 0xF0);
+    int comms = rt ? rt->comms_state : BACNET_COMMS_ENABLED;
 
     if (pdu == PDU_UNCONFIRMED) {
-        if (apdu[1] != SVC_WHO_IS) return 0;
-        if (!whois_selects(apdu + 2, len - 2, dev->device_instance)) return 0;
-        return bacnet_apdu_encode_iam(dev, out, out_cap);
+        uint8_t svc = apdu[1];
+        if (svc == SVC_WHO_IS) {
+            if (comms != BACNET_COMMS_ENABLED) return 0;    /* I-Am is initiation */
+            if (!whois_selects(apdu + 2, len - 2, dev->device_instance)) return 0;
+            return bacnet_apdu_encode_iam(dev, out, out_cap);
+        }
+        if (svc == SVC_WHO_HAS) {
+            if (comms != BACNET_COMMS_ENABLED) return 0;    /* I-Have is initiation */
+            return handle_who_has(apdu + 2, len - 2, dev, io, out, out_cap);
+        }
+        /* TimeSync / UTCTimeSync: DM-TS-B / DM-UTC-B receiver — accept, no reply. */
+        return 0;
     }
 
     if (pdu == PDU_CONFIRMED) {
@@ -618,9 +747,14 @@ int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
         }
         uint8_t invoke = apdu[2], svc = apdu[3];
         const uint8_t *p = apdu + 4; int rem = len - 4;
+        /* communication disabled: answer only DCC / ReinitializeDevice */
+        if (comms == BACNET_COMMS_DISABLED && svc != SVC_DCC && svc != SVC_RD)
+            return 0;
         if (svc == SVC_READ_PROPERTY)  return handle_read_property(p, rem, invoke, dev, io, out, out_cap);
         if (svc == SVC_READ_PROP_MULT) return handle_read_property_multiple(p, rem, invoke, dev, io, out, out_cap);
         if (svc == SVC_WRITE_PROPERTY) return handle_write_property(p, rem, invoke, io, out);
+        if (svc == SVC_DCC)            return handle_dcc(p, rem, invoke, rt, out);
+        if (svc == SVC_RD)             return handle_rd(p, rem, invoke, rt, out);
         int n = 0;
         out[n++] = PDU_REJECT; out[n++] = invoke; out[n++] = REJECT_UNRECOGNIZED_SERVICE;
         return n;

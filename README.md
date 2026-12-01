@@ -25,9 +25,13 @@ ESP32‑C6 device image on every push.
   outputs (16-level Priority_Array + Relinquish_Default), and ReadProperty /
   ReadPropertyMultiple / WriteProperty (incl. RPM `all`). Readable/writable from
   YABE/VTS; backed by an in-RAM simulated point store.
-- **Phase 3 (next):** device management — DeviceCommunicationControl,
-  ReinitializeDevice; optional Who-Has/I-Have + TimeSync for a clean B-ASC claim.
-- **Phase 4:** NVS persistence + Wi-Fi provisioning.
+- **Phase 3 (done):** device management — DeviceCommunicationControl (with
+  timed re-enable), ReinitializeDevice (cold/warm restart), Who-Has → I-Have
+  (by object-id or name), and a TimeSync/UTCTimeSync receiver. All the B-ASC
+  BIBBs (DS-RP/RPM/WP-B, DM-DDB-B, DM-DOB-B, DM-DCC-B, DM-RD-B, DM-TS-B) are
+  now covered, and advertised in Protocol_Services_Supported.
+- **Phase 4 (next):** NVS persistence (device id / port / name / Wi-Fi) +
+  Wi-Fi provisioning.
 
 See the specification:
 
