@@ -41,6 +41,7 @@ See the specification:
 - [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) — architecture, reuse, conformance, phase plan, open decisions
 - [`docs/BACNET_IP.md`](docs/BACNET_IP.md) — BVLC / NPDU / services / UDP glue
 - [`docs/OBJECTS.md`](docs/OBJECTS.md) — the 37‑object model, properties, datatypes, commandability
+- [`docs/PICS.md`](docs/PICS.md) — BACnet PICS (device profile, BIBBs, object types, data link)
 
 Reuses the proven `bacnet_tag` primitive codec and APDU service‑dispatch design
 from [`hoonchiat/BACnetModbus_Thermostat`](https://github.com/hoonchiat/BACnetModbus_Thermostat)
