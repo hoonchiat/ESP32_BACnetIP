@@ -18,7 +18,18 @@ ESP32‑C6 device image on every push.
 
 ## Status
 
-**Design phase.** See the specification before any code:
+- **Phase 1 (done):** Wi-Fi station + BACnet/IP transport (BVLC/NPDU/UDP), device
+  discovery (Who-Is → I-Am). Host-tested; ESP32-C6 image builds in CI.
+- **Phase 2 (done):** object server — 36 objects (AI/AO/AV/BI/BO/BV/MSI/MSO/MSV ×4)
+  + Device, with typed Present_Value (REAL/ENUMERATED/Unsigned), commandable
+  outputs (16-level Priority_Array + Relinquish_Default), and ReadProperty /
+  ReadPropertyMultiple / WriteProperty (incl. RPM `all`). Readable/writable from
+  YABE/VTS; backed by an in-RAM simulated point store.
+- **Phase 3 (next):** device management — DeviceCommunicationControl,
+  ReinitializeDevice; optional Who-Has/I-Have + TimeSync for a clean B-ASC claim.
+- **Phase 4:** NVS persistence + Wi-Fi provisioning.
+
+See the specification:
 
 - [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) — architecture, reuse, conformance, phase plan, open decisions
 - [`docs/BACNET_IP.md`](docs/BACNET_IP.md) — BVLC / NPDU / services / UDP glue

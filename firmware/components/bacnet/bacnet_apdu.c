@@ -1,18 +1,565 @@
 /*
- * bacnet_apdu.c — application layer (Phase 1: Who-Is / I-Am). See header.
+ * bacnet_apdu.c — BACnet application layer (Protocol_Revision 23).
+ *
+ * Phase 1: Who-Is / I-Am.  Phase 2: ReadProperty, ReadPropertyMultiple,
+ * WriteProperty over the 37-object model with typed Present_Value and
+ * commandable outputs. Pure; builds on bacnet_tag. Operates on the APDU only —
+ * the BVLC/NPDU layers are handled by the caller. See bacnet_apdu.h.
  */
 #include "bacnet_apdu.h"
 #include "bacnet_tag.h"
 #include <string.h>
 
-int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev,
-                           uint8_t *out, uint16_t out_cap)
+/* Conformance signalling. */
+#define PROTOCOL_VERSION   1
+#define PROTOCOL_REVISION  23
+#define MODEL_NAME         "ESP32_BACnetIP"
+#define VENDOR_NAME        "DIY Open BAS"
+#define FIRMWARE_REVISION  "0.2"
+#define APP_SW_VERSION     "0.2"
+
+/* PDU type octets (type << 4). */
+#define PDU_CONFIRMED   0x00
+#define PDU_UNCONFIRMED 0x10
+#define PDU_SIMPLE_ACK  0x20
+#define PDU_COMPLEX_ACK 0x30
+#define PDU_ERROR       0x50
+#define PDU_REJECT      0x60
+#define PDU_ABORT       0x70
+
+/* Services. */
+#define SVC_I_AM           0
+#define SVC_WHO_IS         8
+#define SVC_READ_PROPERTY  12
+#define SVC_READ_PROP_MULT 14
+#define SVC_WRITE_PROPERTY 15
+
+/* Property identifiers (clause 21). */
+#define PROP_ACKED_TRANSITIONS 0
+#define PROP_APP_SW_VERSION   12
+#define PROP_EVENT_STATE      36
+#define PROP_FIRMWARE_REV     44
+#define PROP_MAX_APDU         62
+#define PROP_MODEL_NAME       70
+#define PROP_NUMBER_OF_STATES 74
+#define PROP_OBJECT_ID        75
+#define PROP_OBJECT_LIST      76
+#define PROP_OBJECT_NAME      77
+#define PROP_OBJECT_TYPE      79
+#define PROP_OPTIONAL         80
+#define PROP_OUT_OF_SERVICE   81
+#define PROP_POLARITY         84
+#define PROP_PRESENT_VALUE    85
+#define PROP_PRIORITY_ARRAY   87
+#define PROP_PROTO_OBJ_TYPES  96
+#define PROP_PROTO_SERVICES   97
+#define PROP_PROTOCOL_VERSION 98
+#define PROP_RELINQUISH_DEF   104
+#define PROP_REQUIRED         105
+#define PROP_SEGMENTATION     107
+#define PROP_STATUS_FLAGS     111
+#define PROP_SYSTEM_STATUS    112
+#define PROP_UNITS            117
+#define PROP_VENDOR_ID        120
+#define PROP_VENDOR_NAME      121
+#define PROP_PROTOCOL_REV     139
+#define PROP_DATABASE_REV     155
+#define PROP_ALL              8
+#define PROP_APDU_TIMEOUT     11
+#define PROP_APDU_RETRIES     73
+#define PROP_PROPERTY_LIST    371
+
+#define UNITS_NO_UNITS 95
+#define SEGMENTATION_NONE 3
+
+/* Error classes / codes, reject reason. */
+#define ECLASS_DEVICE   0
+#define ECLASS_OBJECT   1
+#define ECLASS_PROPERTY 2
+#define ECLASS_SERVICES 5
+#define ECODE_OTHER 0
+#define ECODE_UNKNOWN_OBJECT      31
+#define ECODE_UNKNOWN_PROPERTY    32
+#define ECODE_VALUE_OUT_OF_RANGE  37
+#define ECODE_WRITE_ACCESS_DENIED 40
+#define ECODE_INVALID_ARRAY_INDEX 42
+#define ECODE_INVALID_DATA_TYPE   9
+#define REJECT_UNRECOGNIZED_SERVICE 9
+
+#define OPENING_TAG(n) (uint8_t)(((n) << 4) | 0x0E)
+#define CLOSING_TAG(n) (uint8_t)(((n) << 4) | 0x0F)
+
+/* encode_object_property return codes (<0). */
+#define EP_UNKNOWN_PROPERTY (-1)
+#define EP_INVALID_INDEX    (-2)
+
+/* ---- object-class helpers ------------------------------------------------ */
+static bool is_analog(uint16_t t)
+{ return t == BACNET_OBJ_ANALOG_INPUT || t == BACNET_OBJ_ANALOG_OUTPUT || t == BACNET_OBJ_ANALOG_VALUE; }
+static bool is_binary(uint16_t t)
+{ return t == BACNET_OBJ_BINARY_INPUT || t == BACNET_OBJ_BINARY_OUTPUT || t == BACNET_OBJ_BINARY_VALUE; }
+static bool is_multistate(uint16_t t)
+{ return t == BACNET_OBJ_MULTISTATE_INPUT || t == BACNET_OBJ_MULTISTATE_OUTPUT || t == BACNET_OBJ_MULTISTATE_VALUE; }
+static bool is_commandable(uint16_t t)
+{ return t == BACNET_OBJ_ANALOG_OUTPUT || t == BACNET_OBJ_BINARY_OUTPUT || t == BACNET_OBJ_MULTISTATE_OUTPUT; }
+
+/* Encode a Present_Value / priority element by object class from a float. */
+static int encode_pv(uint8_t *v, uint16_t t, float val)
+{
+    if (is_analog(t))     return bacnet_encode_real(v, val);
+    if (is_multistate(t)) return bacnet_encode_unsigned(v, (uint32_t)(val + 0.5f));
+    return bacnet_encode_enumerated(v, (uint32_t)(val + 0.5f));   /* binary */
+}
+
+/* ---- small PDU helpers --------------------------------------------------- */
+static int put_context_object_id(uint8_t *b, uint8_t tag, uint16_t type, uint32_t inst)
+{
+    b[0] = (uint8_t)((tag << 4) | 0x08 | 0x04);
+    uint32_t v = (((uint32_t)type & 0x3FF) << 22) | (inst & 0x3FFFFF);
+    b[1] = (uint8_t)(v >> 24); b[2] = (uint8_t)(v >> 16);
+    b[3] = (uint8_t)(v >> 8);  b[4] = (uint8_t)v;
+    return 5;
+}
+
+static int error_pdu(uint8_t *out, uint8_t svc, uint8_t invoke, uint32_t ec, uint32_t co)
+{
+    int n = 0;
+    out[n++] = PDU_ERROR; out[n++] = invoke; out[n++] = svc;
+    n += bacnet_encode_enumerated(out + n, ec);
+    n += bacnet_encode_enumerated(out + n, co);
+    return n;
+}
+
+static void set_bit(uint8_t *octets, int idx) { octets[idx / 8] |= (uint8_t)(0x80 >> (idx % 8)); }
+
+/* ---- property list ------------------------------------------------------- */
+/* Property_List contents (excludes object-id/name/type and property-list). */
+static int property_list_ids(uint16_t otype, bool is_device, uint32_t *ids)
+{
+    if (is_device) {
+        static const uint32_t L[] = {
+            PROP_SYSTEM_STATUS, PROP_VENDOR_NAME, PROP_VENDOR_ID, PROP_MODEL_NAME,
+            PROP_FIRMWARE_REV, PROP_APP_SW_VERSION, PROP_PROTOCOL_VERSION, PROP_PROTOCOL_REV,
+            PROP_PROTO_SERVICES, PROP_PROTO_OBJ_TYPES, PROP_OBJECT_LIST, PROP_MAX_APDU,
+            PROP_SEGMENTATION, PROP_APDU_TIMEOUT, PROP_APDU_RETRIES, PROP_DATABASE_REV };
+        memcpy(ids, L, sizeof L); return (int)(sizeof L / sizeof L[0]);
+    }
+    int n = 0;
+    ids[n++] = PROP_PRESENT_VALUE;
+    ids[n++] = PROP_STATUS_FLAGS;
+    ids[n++] = PROP_EVENT_STATE;
+    ids[n++] = PROP_OUT_OF_SERVICE;
+    if (is_analog(otype))     ids[n++] = PROP_UNITS;
+    if (is_binary(otype))     ids[n++] = PROP_POLARITY;
+    if (is_multistate(otype)) ids[n++] = PROP_NUMBER_OF_STATES;
+    if (is_commandable(otype)) { ids[n++] = PROP_PRIORITY_ARRAY; ids[n++] = PROP_RELINQUISH_DEF; }
+    return n;
+}
+
+/* Full ordered property set incl. object-id/name/type (for the ALL/REQUIRED
+ * special property identifiers). */
+static int all_property_ids(uint16_t otype, bool is_device, uint32_t *ids)
+{
+    int n = 0;
+    ids[n++] = PROP_OBJECT_ID; ids[n++] = PROP_OBJECT_NAME; ids[n++] = PROP_OBJECT_TYPE;
+    n += property_list_ids(otype, is_device, ids + n);
+    ids[n++] = PROP_PROPERTY_LIST;
+    return n;
+}
+
+/* Encode an array property element-or-whole per the (optional) array index. */
+static int encode_id_array(uint8_t *v, const uint32_t *elems, int n, int is_objid, int32_t idx)
+{
+    if (idx == 0) return bacnet_encode_unsigned(v, (uint32_t)n);
+    if (idx > 0) {
+        if (idx > n) return EP_INVALID_INDEX;
+        return is_objid
+            ? bacnet_encode_object_id(v, (uint16_t)(elems[idx - 1] >> 22), elems[idx - 1] & 0x3FFFFF)
+            : bacnet_encode_enumerated(v, elems[idx - 1]);
+    }
+    int b = 0;
+    for (int i = 0; i < n; ++i)
+        b += is_objid
+            ? bacnet_encode_object_id(v + b, (uint16_t)(elems[i] >> 22), elems[i] & 0x3FFFFF)
+            : bacnet_encode_enumerated(v + b, elems[i]);
+    return b;
+}
+
+/* Encode a Priority_Array (16 slots; NULL where relinquished) with optional idx. */
+static int encode_priority_array(uint8_t *v, uint16_t type, uint32_t inst,
+                                 const bacnet_object_io_t *io, int32_t idx)
+{
+    if (idx == 0) return bacnet_encode_unsigned(v, 16);
+    if (idx > 0) {
+        if (idx > 16) return EP_INVALID_INDEX;
+        float val;
+        if (io->get_priority && io->get_priority(type, inst, (uint8_t)idx, &val))
+            return encode_pv(v, type, val);
+        v[0] = 0x00; return 1;                      /* NULL element */
+    }
+    int b = 0;
+    for (uint8_t slot = 1; slot <= 16; ++slot) {
+        float val;
+        if (io->get_priority && io->get_priority(type, inst, slot, &val))
+            b += encode_pv(v + b, type, val);
+        else
+            v[b++] = 0x00;                           /* NULL */
+    }
+    return b;
+}
+
+/* Build a property value into v[] (content between the [3]/[4] tags). */
+static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
+                                  uint32_t propid, int32_t arrayidx, bool is_device,
+                                  const bacnet_device_info_t *dev,
+                                  const bacnet_object_io_t *io)
+{
+    if (is_device) {
+        switch (propid) {
+        case PROP_OBJECT_ID:       return bacnet_encode_object_id(v, BACNET_OBJ_DEVICE, dev->device_instance);
+        case PROP_OBJECT_TYPE:     return bacnet_encode_enumerated(v, BACNET_OBJ_DEVICE);
+        case PROP_OBJECT_NAME:     return bacnet_encode_character_string(v, 128, dev->device_name ? dev->device_name : "");
+        case PROP_SYSTEM_STATUS:   return bacnet_encode_enumerated(v, 0 /* operational */);
+        case PROP_VENDOR_NAME:     return bacnet_encode_character_string(v, 64, VENDOR_NAME);
+        case PROP_VENDOR_ID:       return bacnet_encode_unsigned(v, dev->vendor_id);
+        case PROP_MODEL_NAME:      return bacnet_encode_character_string(v, 64, MODEL_NAME);
+        case PROP_FIRMWARE_REV:    return bacnet_encode_character_string(v, 32, FIRMWARE_REVISION);
+        case PROP_APP_SW_VERSION:  return bacnet_encode_character_string(v, 32, APP_SW_VERSION);
+        case PROP_PROTOCOL_VERSION:return bacnet_encode_unsigned(v, PROTOCOL_VERSION);
+        case PROP_PROTOCOL_REV:    return bacnet_encode_unsigned(v, PROTOCOL_REVISION);
+        case PROP_MAX_APDU:        return bacnet_encode_unsigned(v, dev->max_apdu);
+        case PROP_SEGMENTATION:    return bacnet_encode_enumerated(v, SEGMENTATION_NONE);
+        case PROP_DATABASE_REV:    return bacnet_encode_unsigned(v, 1);
+        case PROP_APDU_TIMEOUT:    return bacnet_encode_unsigned(v, 3000);
+        case PROP_APDU_RETRIES:    return bacnet_encode_unsigned(v, 3);
+        case PROP_PROTO_SERVICES: {
+            uint8_t b[5] = {0};        /* 40-bit BACnetServicesSupported */
+            set_bit(b, 12); set_bit(b, 14); set_bit(b, 15);   /* RP / RPM / WP */
+            set_bit(b, 26); set_bit(b, 34);                   /* i-Am / who-Is */
+            return bacnet_encode_bitstring(v, b, 40);
+        }
+        case PROP_PROTO_OBJ_TYPES: {
+            uint8_t b[3] = {0};        /* object types supported (bits 0..19) */
+            set_bit(b, 0); set_bit(b, 1); set_bit(b, 2);      /* AI AO AV */
+            set_bit(b, 3); set_bit(b, 4); set_bit(b, 5);      /* BI BO BV */
+            set_bit(b, 8);                                    /* Device */
+            set_bit(b, 13); set_bit(b, 14); set_bit(b, 19);   /* MSI MSO MSV */
+            return bacnet_encode_bitstring(v, b, 20);
+        }
+        case PROP_OBJECT_LIST: {
+            uint32_t elems[40]; int n = 0;
+            elems[n++] = ((uint32_t)BACNET_OBJ_DEVICE << 22) | (dev->device_instance & 0x3FFFFF);
+            uint32_t cnt = io->count();
+            for (uint32_t k = 0; k < cnt && n < 40; ++k) {
+                uint16_t t; uint32_t i2;
+                if (io->at(k, &t, &i2)) elems[n++] = ((uint32_t)t << 22) | (i2 & 0x3FFFFF);
+            }
+            return encode_id_array(v, elems, n, 1 /*objid*/, arrayidx);
+        }
+        case PROP_PROPERTY_LIST: {
+            uint32_t ids[24]; int n = property_list_ids(0, true, ids);
+            return encode_id_array(v, ids, n, 0, arrayidx);
+        }
+        default: return EP_UNKNOWN_PROPERTY;
+        }
+    }
+
+    /* non-device object */
+    const char *name = NULL; bool w; uint16_t units = UNITS_NO_UNITS, num_states = 0;
+    io->info(otype, oinst, &name, &w, &units, &num_states);
+    switch (propid) {
+    case PROP_OBJECT_ID:   return bacnet_encode_object_id(v, otype, oinst);
+    case PROP_OBJECT_TYPE: return bacnet_encode_enumerated(v, otype);
+    case PROP_OBJECT_NAME: return bacnet_encode_character_string(v, 64, name ? name : "");
+    case PROP_EVENT_STATE: return bacnet_encode_enumerated(v, 0 /* normal */);
+    case PROP_OUT_OF_SERVICE: return bacnet_encode_boolean(v, io->get_oos && io->get_oos(otype, oinst));
+    case PROP_STATUS_FLAGS: {
+        bool valid = true; io->get(otype, oinst, &valid);
+        bool oos = io->get_oos && io->get_oos(otype, oinst);
+        return bacnet_encode_status_flags(v, false, !valid, oos, oos);
+    }
+    case PROP_PRESENT_VALUE: {
+        bool valid; float val = io->get(otype, oinst, &valid);
+        return encode_pv(v, otype, val);
+    }
+    case PROP_UNITS:
+        if (!is_analog(otype)) return EP_UNKNOWN_PROPERTY;
+        return bacnet_encode_enumerated(v, units);
+    case PROP_NUMBER_OF_STATES:
+        if (!is_multistate(otype)) return EP_UNKNOWN_PROPERTY;
+        return bacnet_encode_unsigned(v, num_states);
+    case PROP_POLARITY:
+        if (!is_binary(otype)) return EP_UNKNOWN_PROPERTY;
+        return bacnet_encode_enumerated(v, 0 /* normal */);
+    case PROP_PRIORITY_ARRAY:
+        if (!is_commandable(otype)) return EP_UNKNOWN_PROPERTY;
+        return encode_priority_array(v, otype, oinst, io, arrayidx);
+    case PROP_RELINQUISH_DEF: {
+        if (!is_commandable(otype)) return EP_UNKNOWN_PROPERTY;
+        float rd = 0.0f;
+        if (io->get_relinquish_default) io->get_relinquish_default(otype, oinst, &rd);
+        return encode_pv(v, otype, rd);
+    }
+    case PROP_PROPERTY_LIST: {
+        uint32_t ids[24]; int n = property_list_ids(otype, false, ids);
+        return encode_id_array(v, ids, n, 0, arrayidx);
+    }
+    default: return EP_UNKNOWN_PROPERTY;
+    }
+}
+
+/* Parse ctx[0] object-id + ctx[1] property-id + optional ctx[2] array index. */
+static int parse_object_and_property(const uint8_t *p, int rem, uint16_t *otype,
+                                     uint32_t *oinst, uint32_t *propid, int32_t *arrayidx)
+{
+    uint8_t tn; bool ctx; uint32_t lvt; const uint8_t *p0 = p;
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || !ctx || tn != 0 || lvt != 4) return -1;
+    if (bacnet_decode_object_id(p + c, rem - c, otype, oinst) < 0) return -1;
+    p += c + 4; rem -= c + 4;
+
+    c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || !ctx || tn != 1) return -1;
+    if (bacnet_decode_unsigned(p + c, rem - c, lvt, propid) < 0) return -1;
+    p += c + lvt; rem -= c + lvt;
+
+    *arrayidx = -1;
+    if (rem > 0) {
+        c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+        if (c > 0 && ctx && tn == 2) {
+            uint32_t ai; if (bacnet_decode_unsigned(p + c, rem - c, lvt, &ai) >= 0) {
+                *arrayidx = (int32_t)ai; p += c + lvt;
+            }
+        }
+    }
+    return (int)(p - p0);
+}
+
+static int read_prop_ack_header(uint8_t *out, uint8_t invoke, uint16_t otype,
+                                uint32_t oinst, uint32_t propid, int32_t arrayidx)
+{
+    int n = 0;
+    out[n++] = PDU_COMPLEX_ACK; out[n++] = invoke; out[n++] = SVC_READ_PROPERTY;
+    n += put_context_object_id(out + n, 0, otype, oinst);
+    n += bacnet_encode_context_unsigned(out + n, 1, propid);
+    if (arrayidx >= 0) n += bacnet_encode_context_unsigned(out + n, 2, (uint32_t)arrayidx);
+    return n;
+}
+
+static int handle_read_property(const uint8_t *p, int rem, uint8_t invoke,
+                                const bacnet_device_info_t *dev,
+                                const bacnet_object_io_t *io, uint8_t *out, uint16_t out_cap)
+{
+    uint16_t otype; uint32_t oinst, propid; int32_t arrayidx;
+    if (parse_object_and_property(p, rem, &otype, &oinst, &propid, &arrayidx) < 0) return 0;
+
+    bool is_device = (otype == BACNET_OBJ_DEVICE && oinst == dev->device_instance);
+    const char *nm; bool w; uint16_t u, ns;
+    if (!is_device && !io->info(otype, oinst, &nm, &w, &u, &ns))
+        return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_OBJECT, ECODE_UNKNOWN_OBJECT);
+
+    uint8_t v[512];
+    int vn = encode_object_property(v, otype, oinst, propid, arrayidx, is_device, dev, io);
+    if (vn == EP_UNKNOWN_PROPERTY)
+        return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_UNKNOWN_PROPERTY);
+    if (vn == EP_INVALID_INDEX)
+        return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_INVALID_ARRAY_INDEX);
+
+    int n = read_prop_ack_header(out, invoke, otype, oinst, propid, arrayidx);
+    n += bacnet_encode_opening_tag(out + n, 3);
+    if ((uint16_t)(n + vn + 1) > out_cap) return 0;
+    memcpy(out + n, v, vn); n += vn;
+    n += bacnet_encode_closing_tag(out + n, 3);
+    return n;
+}
+
+/* Emit one property's result inside an RPM list-of-results (property-value or
+ * property-access-error). Returns bytes added, or -1 on capacity overflow. */
+static int rpm_emit_one(uint8_t *out, int n, uint16_t out_cap, uint16_t otype,
+                        uint32_t oinst, uint32_t propid, int32_t arrayidx,
+                        bool is_device, bool known,
+                        const bacnet_device_info_t *dev, const bacnet_object_io_t *io)
+{
+    n += bacnet_encode_context_unsigned(out + n, 2, propid);
+    if (arrayidx >= 0) n += bacnet_encode_context_unsigned(out + n, 3, (uint32_t)arrayidx);
+
+    uint8_t v[512];
+    int vn = known ? encode_object_property(v, otype, oinst, propid, arrayidx, is_device, dev, io)
+                   : EP_UNKNOWN_PROPERTY;
+    if (vn >= 0) {
+        if ((uint16_t)(n + vn + 2) > out_cap) return -1;
+        n += bacnet_encode_opening_tag(out + n, 4);
+        memcpy(out + n, v, vn); n += vn;
+        n += bacnet_encode_closing_tag(out + n, 4);
+    } else {
+        uint32_t ec = known ? ECLASS_PROPERTY : ECLASS_OBJECT;
+        uint32_t co = !known ? ECODE_UNKNOWN_OBJECT
+                     : (vn == EP_INVALID_INDEX ? ECODE_INVALID_ARRAY_INDEX : ECODE_UNKNOWN_PROPERTY);
+        if ((uint16_t)(n + 8) > out_cap) return -1;
+        n += bacnet_encode_opening_tag(out + n, 5);
+        n += bacnet_encode_enumerated(out + n, ec);
+        n += bacnet_encode_enumerated(out + n, co);
+        n += bacnet_encode_closing_tag(out + n, 5);
+    }
+    return n;
+}
+
+static int handle_read_property_multiple(const uint8_t *p, int rem, uint8_t invoke,
+                                         const bacnet_device_info_t *dev,
+                                         const bacnet_object_io_t *io,
+                                         uint8_t *out, uint16_t out_cap)
+{
+    int n = 0;
+    out[n++] = PDU_COMPLEX_ACK; out[n++] = invoke; out[n++] = SVC_READ_PROP_MULT;
+
+    uint8_t tn; bool ctx; uint32_t lvt;
+    while (rem > 0) {
+        int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+        if (c <= 0 || !ctx || tn != 0 || lvt != 4) return 0;
+        uint16_t otype; uint32_t oinst;
+        if (bacnet_decode_object_id(p + c, rem - c, &otype, &oinst) < 0) return 0;
+        p += c + 4; rem -= c + 4;
+        if (rem < 1 || p[0] != OPENING_TAG(1)) return 0;
+        p += 1; rem -= 1;
+
+        bool is_device = (otype == BACNET_OBJ_DEVICE && oinst == dev->device_instance);
+        const char *nm; bool w; uint16_t u, ns;
+        bool known = is_device || io->info(otype, oinst, &nm, &w, &u, &ns);
+
+        n += put_context_object_id(out + n, 0, otype, oinst);
+        n += bacnet_encode_opening_tag(out + n, 1);
+
+        while (rem >= 1 && p[0] != CLOSING_TAG(1)) {
+            uint32_t propid; int32_t arrayidx = -1;
+            c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+            if (c <= 0 || !ctx || tn != 0) return 0;
+            if (bacnet_decode_unsigned(p + c, rem - c, lvt, &propid) < 0) return 0;
+            p += c + lvt; rem -= c + lvt;
+            if (rem >= 1) {
+                int c2 = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+                if (c2 > 0 && ctx && tn == 1) {
+                    uint32_t ai; if (bacnet_decode_unsigned(p + c2, rem - c2, lvt, &ai) >= 0) {
+                        arrayidx = (int32_t)ai; p += c2 + lvt; rem -= c2 + lvt;
+                    }
+                }
+            }
+
+            if (known && (propid == PROP_ALL || propid == PROP_REQUIRED)) {
+                uint32_t ids[24];
+                int m = all_property_ids(otype, is_device, ids);
+                for (int k = 0; k < m; ++k) {
+                    n = rpm_emit_one(out, n, out_cap, otype, oinst, ids[k], -1,
+                                     is_device, known, dev, io);
+                    if (n < 0) return 0;
+                }
+            } else if (known && propid == PROP_OPTIONAL) {
+                /* no optional properties implemented -> empty result set */
+            } else {
+                n = rpm_emit_one(out, n, out_cap, otype, oinst, propid, arrayidx,
+                                 is_device, known, dev, io);
+                if (n < 0) return 0;
+            }
+        }
+        if (rem < 1) return 0;
+        p += 1; rem -= 1;                                    /* consume CLOSING_TAG(1) */
+        n += bacnet_encode_closing_tag(out + n, 1);
+    }
+    return n;
+}
+
+/* Decode the value inside WriteProperty [3]..[3], and the optional [4] priority.
+ * Sets *is_null on an application NULL (relinquish). Returns bytes consumed from
+ * p (starting at the [3] opening tag), or <0 on malformed. */
+static int decode_write_value(const uint8_t *p, int rem,
+                              float *value, bool *is_null, uint8_t *priority)
+{
+    const uint8_t *p0 = p;
+    *is_null = false; *priority = 16;
+    if (rem < 1 || p[0] != OPENING_TAG(3)) return -1;
+    p += 1; rem -= 1;
+
+    uint8_t tn; bool ctx; uint32_t lvt;
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || ctx) return -1;
+    if (tn == BACNET_TAG_NULL) {
+        *is_null = true; p += c; rem -= c;      /* NULL value: tag only */
+    } else if (tn == BACNET_TAG_REAL) {
+        if (bacnet_decode_real(p + c, rem - c, value) < 0) return -1;
+        p += c + 4; rem -= c + 4;
+    } else if (tn == BACNET_TAG_UNSIGNED_INT || tn == BACNET_TAG_ENUMERATED) {
+        uint32_t uu; if (bacnet_decode_unsigned(p + c, rem - c, lvt, &uu) < 0) return -1;
+        *value = (float)uu; p += c + lvt; rem -= c + lvt;
+    } else {
+        return -2;                              /* wrong datatype */
+    }
+    if (rem >= 1 && p[0] == CLOSING_TAG(3)) { p += 1; rem -= 1; }
+
+    if (rem >= 1) {                             /* optional [4] priority */
+        c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+        if (c > 0 && ctx && tn == 4) {
+            uint32_t pr; if (bacnet_decode_unsigned(p + c, rem - c, lvt, &pr) >= 0 && pr >= 1 && pr <= 16) {
+                *priority = (uint8_t)pr; p += c + lvt;
+            }
+        }
+    }
+    return (int)(p - p0);
+}
+
+static int handle_write_property(const uint8_t *p, int rem, uint8_t invoke,
+                                 const bacnet_object_io_t *io, uint8_t *out)
+{
+    uint16_t otype; uint32_t oinst, propid; int32_t arrayidx;
+    int consumed = parse_object_and_property(p, rem, &otype, &oinst, &propid, &arrayidx);
+    if (consumed < 0) return 0;
+    p += consumed; rem -= consumed;
+
+    const char *nm; bool writable = false; uint16_t u, ns;
+    if (!io->info(otype, oinst, &nm, &writable, &u, &ns))
+        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_OBJECT, ECODE_UNKNOWN_OBJECT);
+
+    /* Out_Of_Service (boolean) */
+    if (propid == PROP_OUT_OF_SERVICE) {
+        if (rem < 1 || p[0] != OPENING_TAG(3)) return 0;
+        uint8_t tn; bool ctx; uint32_t lvt;
+        int c = bacnet_decode_tag(p + 1, rem - 1, &tn, &ctx, &lvt);
+        if (c <= 0 || ctx || tn != BACNET_TAG_BOOLEAN)
+            return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_INVALID_DATA_TYPE);
+        int r = io->set_oos ? io->set_oos(otype, oinst, lvt != 0) : 2;
+        if (r != 0) return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
+        int n = 0; out[n++] = PDU_SIMPLE_ACK; out[n++] = invoke; out[n++] = SVC_WRITE_PROPERTY;
+        return n;
+    }
+
+    if (propid != PROP_PRESENT_VALUE)
+        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
+
+    float value = 0.0f; bool is_null; uint8_t priority;
+    int dv = decode_write_value(p, rem, &value, &is_null, &priority);
+    if (dv == -2)
+        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_INVALID_DATA_TYPE);
+    if (dv < 0) return 0;
+
+    int r;
+    if (is_commandable(otype)) {
+        r = io->set_priority ? io->set_priority(otype, oinst, value, priority, is_null) : 2;
+    } else {
+        if (is_null)   /* relinquish is meaningless on a non-commandable object */
+            return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
+        r = io->set(otype, oinst, value);
+    }
+    if (r == 1) return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_VALUE_OUT_OF_RANGE);
+    if (r == 2) return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
+
+    int n = 0; out[n++] = PDU_SIMPLE_ACK; out[n++] = invoke; out[n++] = SVC_WRITE_PROPERTY;
+    return n;
+}
+
+/* ---- Phase 1 helpers (retained) ------------------------------------------ */
+int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev, uint8_t *out, uint16_t out_cap)
 {
     if (!dev || !out || out_cap < 2) return -1;
     int n = 0;
-    out[n++] = (uint8_t)(BACNET_PDU_UNCONFIRMED_REQUEST << 4);  /* 0x10 */
-    out[n++] = BACNET_UNCONF_I_AM;                               /* 0x00 */
-    /* I-Am: object-id (device), max-apdu, segmentation, vendor-id (all app-tagged) */
+    out[n++] = PDU_UNCONFIRMED; out[n++] = SVC_I_AM;
     n += bacnet_encode_object_id(out + n, BACNET_OBJ_DEVICE, dev->device_instance);
     n += bacnet_encode_unsigned(out + n, dev->max_apdu);
     n += bacnet_encode_enumerated(out + n, dev->segmentation);
@@ -21,40 +568,62 @@ int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev,
     return n;
 }
 
+/* true if this Who-Is (optional instance range) selects our device */
+static bool whois_selects(const uint8_t *p, int rem, uint32_t inst)
+{
+    if (rem <= 0) return true;
+    uint8_t tn; bool ctx; uint32_t lvt, lo = 0, hi = 0;
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || !ctx || tn != 0) return true;
+    if (bacnet_decode_unsigned(p + c, rem - c, lvt, &lo) < 0) return true;
+    p += c + lvt; rem -= c + lvt;
+    c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || !ctx || tn != 1) return true;
+    if (bacnet_decode_unsigned(p + c, rem - c, lvt, &hi) < 0) return true;
+    return inst >= lo && inst <= hi;
+}
+
 int bacnet_apdu_discovery(const uint8_t *apdu, uint16_t len,
                           const bacnet_device_info_t *dev,
                           uint8_t *out, uint16_t out_cap)
 {
     if (!apdu || !dev || len < 2) return 0;
     if ((apdu[0] >> 4) != BACNET_PDU_UNCONFIRMED_REQUEST) return 0;
-    if (apdu[1] != BACNET_UNCONF_WHO_IS) return 0;
+    if (apdu[1] != SVC_WHO_IS) return 0;
+    if (!whois_selects(apdu + 2, len - 2, dev->device_instance)) return 0;
+    return bacnet_apdu_encode_iam(dev, out, out_cap);
+}
 
-    /* Optional device-instance range: context [0] low, context [1] high. */
-    bool have_range = false;
-    uint32_t low = 0, high = 0;
-    size_t i = 2;
-    if (i < len) {
-        uint8_t tag; bool ctx; uint32_t lvt;
-        int t = bacnet_decode_tag(apdu + i, len - i, &tag, &ctx, &lvt);
-        if (t > 0 && ctx && tag == 0) {
-            int v = bacnet_decode_unsigned(apdu + i + t, len - i - t, lvt, &low);
-            if (v < 0) return 0;
-            i += (size_t)t + (size_t)v;
-            /* high limit [1] */
-            if (i < len) {
-                t = bacnet_decode_tag(apdu + i, len - i, &tag, &ctx, &lvt);
-                if (t > 0 && ctx && tag == 1) {
-                    v = bacnet_decode_unsigned(apdu + i + t, len - i - t, lvt, &high);
-                    if (v < 0) return 0;
-                    have_range = true;
-                }
-            }
-        }
+/* ---- top-level dispatch -------------------------------------------------- */
+int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
+                        const bacnet_device_info_t *dev,
+                        const bacnet_object_io_t *io,
+                        uint8_t *out, uint16_t out_cap)
+{
+    if (!apdu || !dev || !io || len < 2) return 0;
+    uint8_t pdu = (uint8_t)(apdu[0] & 0xF0);
+
+    if (pdu == PDU_UNCONFIRMED) {
+        if (apdu[1] != SVC_WHO_IS) return 0;
+        if (!whois_selects(apdu + 2, len - 2, dev->device_instance)) return 0;
+        return bacnet_apdu_encode_iam(dev, out, out_cap);
     }
 
-    if (have_range &&
-        (dev->device_instance < low || dev->device_instance > high))
-        return 0;   /* not selected */
-
-    return bacnet_apdu_encode_iam(dev, out, out_cap);
+    if (pdu == PDU_CONFIRMED) {
+        if (len < 4) return 0;
+        if (apdu[0] & 0x08) {                          /* segmented request: unsupported */
+            int n = 0; out[n++] = PDU_ABORT; out[n++] = apdu[2];
+            out[n++] = 4 /* segmentation-not-supported */;
+            return n;
+        }
+        uint8_t invoke = apdu[2], svc = apdu[3];
+        const uint8_t *p = apdu + 4; int rem = len - 4;
+        if (svc == SVC_READ_PROPERTY)  return handle_read_property(p, rem, invoke, dev, io, out, out_cap);
+        if (svc == SVC_READ_PROP_MULT) return handle_read_property_multiple(p, rem, invoke, dev, io, out, out_cap);
+        if (svc == SVC_WRITE_PROPERTY) return handle_write_property(p, rem, invoke, io, out);
+        int n = 0;
+        out[n++] = PDU_REJECT; out[n++] = invoke; out[n++] = REJECT_UNRECOGNIZED_SERVICE;
+        return n;
+    }
+    return 0;
 }

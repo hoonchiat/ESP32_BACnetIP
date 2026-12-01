@@ -18,6 +18,7 @@
 #include "bacnet_bvlc.h"
 #include "bacnet_npdu.h"
 #include "bacnet_apdu.h"
+#include "bacnet_objects.h"
 
 #define TAG "bacnet_ip"
 
@@ -26,6 +27,7 @@
 
 static EventGroupHandle_t s_wifi_events;
 static bacnet_device_info_t s_dev;
+static const bacnet_object_io_t *s_io;    /* object server vtable */
 static int       s_sock = -1;
 static uint16_t  s_port;
 static uint32_t  s_bcast_addr;       /* network-order IPv4 broadcast of our subnet */
@@ -111,18 +113,26 @@ static void handle_npdu(const uint8_t *npdu, uint16_t npdu_len,
     if (npdu_decode(npdu, npdu_len, &nd) != 0) return;
     if (nd.network_message || !nd.apdu) return;      /* not an APDU for us */
 
-    uint8_t apdu[64];
-    int an = bacnet_apdu_discovery(nd.apdu, nd.apdu_len, &s_dev, apdu, sizeof apdu);
-    if (an <= 0) return;                             /* Phase 1: only I-Am replies */
+    /* Static buffers (single rx task, not reentrant): an RPM-ALL response can
+     * approach the 1476-octet APDU limit. */
+    static uint8_t apdu[1476];
+    int an = bacnet_apdu_process(nd.apdu, nd.apdu_len, &s_dev, s_io, apdu, sizeof apdu);
+    if (an <= 0) return;
 
-    /* I-Am is broadcast per the standard so other nodes/BBMDs learn us. */
-    uint8_t npv[80];
+    /* An unconfirmed response is an I-Am -> broadcast so peers/BBMDs learn us;
+     * a confirmed ACK/Error -> unicast back to the requester. */
+    bool broadcast = ((apdu[0] >> 4) == BACNET_PDU_UNCONFIRMED_REQUEST);
+
+    static uint8_t npv[1500];
     int nn = npdu_encode(npv, sizeof npv, false, NULL, apdu, (uint16_t)an);
     if (nn <= 0) return;
-    uint8_t out[96];
-    int on = bvlc_encode_npdu(out, sizeof out, BVLC_ORIGINAL_BROADCAST, npv, (uint16_t)nn);
-    if (on > 0) send_to(s_bcast_addr, s_port, out, (size_t)on);
-    (void)from_ip; (void)from_port;
+    static uint8_t out[1520];
+    int on = bvlc_encode_npdu(out, sizeof out,
+                 broadcast ? BVLC_ORIGINAL_BROADCAST : BVLC_ORIGINAL_UNICAST,
+                 npv, (uint16_t)nn);
+    if (on <= 0) return;
+    if (broadcast) send_to(s_bcast_addr, s_port, out, (size_t)on);
+    else           send_to(from_ip, from_port, out, (size_t)on);
 }
 
 static void rx_task(void *arg)
@@ -173,6 +183,9 @@ int bacnet_ip_start(const bacnet_ip_config_t *cfg)
     s_dev.max_apdu        = 1476;
     s_dev.segmentation    = BACNET_SEGMENTATION_NONE;
     s_port                = cfg->udp_port ? cfg->udp_port : 47808;
+
+    bacnet_objects_init();              /* 36-object store (simulated backing) */
+    s_io = bacnet_objects_io();
 
     wifi_start(cfg->wifi_ssid, cfg->wifi_password);
 

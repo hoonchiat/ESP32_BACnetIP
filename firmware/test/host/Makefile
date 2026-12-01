@@ -12,11 +12,12 @@ BAC_INC  := -I$(BAC)/include
 .PHONY: all test clean
 all: test
 
-test: test_bacnet_tag test_bacnet_bvlc test_bacnet_npdu test_bacnet_apdu
-	@echo "=== bacnet_tag ===";  ./test_bacnet_tag
-	@echo "=== bacnet_bvlc ==="; ./test_bacnet_bvlc
-	@echo "=== bacnet_npdu ==="; ./test_bacnet_npdu
-	@echo "=== bacnet_apdu ==="; ./test_bacnet_apdu
+test: test_bacnet_tag test_bacnet_bvlc test_bacnet_npdu test_bacnet_apdu test_bacnet_objects
+	@echo "=== bacnet_tag ===";     ./test_bacnet_tag
+	@echo "=== bacnet_bvlc ===";    ./test_bacnet_bvlc
+	@echo "=== bacnet_npdu ===";    ./test_bacnet_npdu
+	@echo "=== bacnet_apdu ===";    ./test_bacnet_apdu
+	@echo "=== bacnet_objects ==="; ./test_bacnet_objects
 
 test_bacnet_tag: test_bacnet_tag.c $(BAC)/bacnet_tag.c
 	$(CC) $(CFLAGS) $(BAC_INC) $^ -o $@ $(LDLIBS)
@@ -30,5 +31,8 @@ test_bacnet_npdu: test_bacnet_npdu.c $(BAC)/bacnet_npdu.c
 test_bacnet_apdu: test_bacnet_apdu.c $(BAC)/bacnet_apdu.c $(BAC)/bacnet_tag.c
 	$(CC) $(CFLAGS) $(BAC_INC) $^ -o $@ $(LDLIBS)
 
+test_bacnet_objects: test_bacnet_objects.c $(BAC)/bacnet_objects.c $(BAC)/bacnet_apdu.c $(BAC)/bacnet_tag.c
+	$(CC) $(CFLAGS) $(BAC_INC) $^ -o $@ $(LDLIBS)
+
 clean:
-	rm -f test_bacnet_tag test_bacnet_bvlc test_bacnet_npdu test_bacnet_apdu
+	rm -f test_bacnet_tag test_bacnet_bvlc test_bacnet_npdu test_bacnet_apdu test_bacnet_objects

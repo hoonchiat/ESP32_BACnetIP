@@ -1,11 +1,16 @@
 /*
  * bacnet_apdu — BACnet application layer (ASHRAE 135, Protocol_Revision 23).
  *
- * Pure C, host-testable. PHASE 1 scope: device discovery — decode Who-Is
- * (honouring the optional device-instance range) and encode the I-Am reply.
- * The data-sharing services (ReadProperty / ReadPropertyMultiple /
- * WriteProperty) and device-management services (DCC / ReinitializeDevice) are
- * layered on in later phases over the object server, reusing bacnet_tag.
+ * Pure C, host-testable, transport-agnostic: it is handed the APDU bytes (the
+ * BVLC + NPDU layers are peeled off by the caller) and writes a response APDU.
+ *
+ * PHASE 1: device discovery (Who-Is -> I-Am).
+ * PHASE 2 (this file): the data-sharing object server — ReadProperty,
+ *   ReadPropertyMultiple and WriteProperty across the 37-object model, with
+ *   typed Present_Value (REAL / ENUMERATED / Unsigned by class) and commandable
+ *   outputs (16-level Priority_Array + Relinquish_Default). Object access is
+ *   injected through bacnet_object_io_t so the layer stays decoupled from the
+ *   point store. DeviceCommunicationControl / ReinitializeDevice are Phase 3.
  */
 #ifndef BACNET_APDU_H
 #define BACNET_APDU_H
@@ -38,7 +43,14 @@ enum {
     BACNET_UNCONF_WHO_IS  = 8,
 };
 
-/* Segmentation-supported enumeration (device object / I-Am). */
+/* Confirmed service choices handled in Phase 2. */
+enum {
+    BACNET_CONF_READ_PROPERTY          = 12,
+    BACNET_CONF_READ_PROPERTY_MULTIPLE = 14,
+    BACNET_CONF_WRITE_PROPERTY         = 15,
+};
+
+/* Segmentation-supported enumeration. */
 enum {
     BACNET_SEGMENTATION_BOTH     = 0,
     BACNET_SEGMENTATION_TRANSMIT = 1,
@@ -46,9 +58,21 @@ enum {
     BACNET_SEGMENTATION_NONE     = 3,
 };
 
-#define BACNET_OBJ_DEVICE 8
+/* Object types in this device's model (clause 21). */
+enum {
+    BACNET_OBJ_ANALOG_INPUT     = 0,
+    BACNET_OBJ_ANALOG_OUTPUT    = 1,
+    BACNET_OBJ_ANALOG_VALUE     = 2,
+    BACNET_OBJ_BINARY_INPUT     = 3,
+    BACNET_OBJ_BINARY_OUTPUT    = 4,
+    BACNET_OBJ_BINARY_VALUE     = 5,
+    BACNET_OBJ_DEVICE           = 8,
+    BACNET_OBJ_MULTISTATE_INPUT = 13,
+    BACNET_OBJ_MULTISTATE_OUTPUT= 14,
+    BACNET_OBJ_MULTISTATE_VALUE = 19,
+};
 
-/* Device identity used across services. */
+/* Device identity. */
 typedef struct {
     uint32_t    device_instance;   /* 0 .. 4194302 */
     const char *device_name;
@@ -57,16 +81,50 @@ typedef struct {
     uint8_t     segmentation;      /* BACNET_SEGMENTATION_* (NONE for this device) */
 } bacnet_device_info_t;
 
-/* If `apdu` is a Who-Is whose (optional) instance range includes our device,
- * encode an I-Am into `out` and return its length (>0). Returns 0 when the APDU
- * is not a Who-Is, or is a Who-Is that does not select this device. */
+/*
+ * Object-access seam, implemented by the point store (bacnet_objects).
+ * Present_Value is carried as a float in all three classes: REAL directly,
+ * binary as 0/1, multistate as its ordinal 1..N. The commandable hooks
+ * (get_priority / get_relinquish_default / set_priority) are used only for
+ * output objects; they may be left NULL on a store with no commandable objects.
+ */
+typedef struct {
+    uint32_t (*count)(void);                                   /* # application objects */
+    bool (*at)(uint32_t index, uint16_t *type, uint32_t *instance);
+    /* metadata; units = 95 (no-units) and num_states = 0 when not applicable;
+     * *writable reflects whether Present_Value may be written at all. */
+    bool (*info)(uint16_t type, uint32_t instance, const char **name,
+                 bool *writable, uint16_t *units, uint16_t *num_states);
+    /* effective present value; *valid drives the Status_Flags fault bit. */
+    float (*get)(uint16_t type, uint32_t instance, bool *valid);
+    /* plain Present_Value write (value objects): 0 ok, 1 range, 2 denied. */
+    int   (*set)(uint16_t type, uint32_t instance, float value);
+    /* Out_Of_Service read/write. set_oos returns 0 ok / 2 denied. */
+    bool  (*get_oos)(uint16_t type, uint32_t instance);
+    int   (*set_oos)(uint16_t type, uint32_t instance, bool oos);
+    /* commandable output hooks (NULL if the store has no commandable objects) */
+    bool  (*get_priority)(uint16_t type, uint32_t instance, uint8_t slot /*1..16*/, float *val); /* false = NULL slot */
+    bool  (*get_relinquish_default)(uint16_t type, uint32_t instance, float *val);
+    int   (*set_priority)(uint16_t type, uint32_t instance, float val, uint8_t prio /*1..16*/, bool relinquish);
+} bacnet_object_io_t;
+
+/* ---- Phase 1 discovery (retained) ---------------------------------------- */
 int bacnet_apdu_discovery(const uint8_t *apdu, uint16_t len,
                           const bacnet_device_info_t *dev,
                           uint8_t *out, uint16_t out_cap);
-
-/* Encode an unsolicited I-Am (e.g. broadcast at power-up). Returns length. */
 int bacnet_apdu_encode_iam(const bacnet_device_info_t *dev,
                            uint8_t *out, uint16_t out_cap);
+
+/* ---- Phase 2 object server ----------------------------------------------- */
+/* Process one received APDU. Writes a response APDU to `out` and returns its
+ * length, or 0 when no response is warranted. The response to a Who-Is is an
+ * I-Am (unconfirmed — the caller broadcasts it); confirmed requests yield a
+ * Complex-ACK / Simple-ACK / Error / Reject (the caller unicasts to the sender).
+ */
+int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
+                        const bacnet_device_info_t *dev,
+                        const bacnet_object_io_t *io,
+                        uint8_t *out, uint16_t out_cap);
 
 #ifdef __cplusplus
 }
