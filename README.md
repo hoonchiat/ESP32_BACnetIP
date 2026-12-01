@@ -30,8 +30,11 @@ ESP32‑C6 device image on every push.
   (by object-id or name), and a TimeSync/UTCTimeSync receiver. All the B-ASC
   BIBBs (DS-RP/RPM/WP-B, DM-DDB-B, DM-DOB-B, DM-DCC-B, DM-RD-B, DM-TS-B) are
   now covered, and advertised in Protocol_Services_Supported.
-- **Phase 4 (next):** NVS persistence (device id / port / name / Wi-Fi) +
-  Wi-Fi provisioning.
+- **Phase 4 (done):** persisted configuration — device instance, UDP port,
+  vendor id, Object_Name and Wi-Fi credentials are stored in NVS and loaded at
+  boot, seeded from the menuconfig defaults on first boot. (Runtime
+  provisioning via SoftAP/BLE is intentionally out of scope — set defaults in
+  `menuconfig`, or change NVS values, and reboot.)
 
 See the specification:
 

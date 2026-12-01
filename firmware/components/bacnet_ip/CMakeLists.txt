@@ -3,5 +3,5 @@ idf_component_register(
     SRCS "bacnet_ip.c"
     INCLUDE_DIRS "include"
     REQUIRES bacnet
-    PRIV_REQUIRES esp_wifi esp_event esp_netif nvs_flash lwip esp_timer esp_system
+    PRIV_REQUIRES esp_wifi esp_event esp_netif lwip esp_timer esp_system
 )

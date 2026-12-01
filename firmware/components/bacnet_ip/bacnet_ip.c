@@ -12,7 +12,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
-#include "nvs_flash.h"
 #include <string.h>
 
 #include "lwip/sockets.h"
@@ -193,12 +192,7 @@ static void rx_task(void *arg)
 int bacnet_ip_start(const bacnet_ip_config_t *cfg)
 {
     if (!cfg) return -1;
-
-    esp_err_t nv = nvs_flash_init();
-    if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ESP_ERROR_CHECK(nvs_flash_init());
-    }
+    /* NVS is initialised by bacnet_config_load() in app_main, before this. */
 
     s_dev.device_instance = cfg->device_instance;
     s_dev.device_name     = cfg->device_name;

@@ -5,4 +5,5 @@ idf_component_register(
         "."
     REQUIRES
         bacnet_ip
+        bacnet_config
 )

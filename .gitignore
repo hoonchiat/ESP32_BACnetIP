@@ -12,6 +12,7 @@ firmware/test/host/test_bacnet_npdu
 firmware/test/host/test_bacnet_apdu
 firmware/test/host/test_bacnet_objects
 firmware/test/host/test_bacnet_devmgmt
+firmware/test/host/test_bacnet_config
 
 # Editor / OS
 *.o
