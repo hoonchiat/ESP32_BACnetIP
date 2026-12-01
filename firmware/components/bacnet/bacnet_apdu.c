@@ -74,6 +74,11 @@
 #define PROP_APDU_TIMEOUT     11
 #define PROP_APDU_RETRIES     73
 #define PROP_PROPERTY_LIST    371
+#define PROP_DAYLIGHT_SAVINGS 24
+#define PROP_DEVICE_ADDR_BIND 30
+#define PROP_LOCAL_DATE       56
+#define PROP_LOCAL_TIME       57
+#define PROP_UTC_OFFSET       119
 
 #define UNITS_NO_UNITS 95
 #define SEGMENTATION_NONE 3
@@ -91,7 +96,9 @@
 #define ECODE_INVALID_ARRAY_INDEX 42
 #define ECODE_INVALID_DATA_TYPE   9
 #define ECODE_OPT_NOT_SUPPORTED   45
+#define ECODE_NOT_ARRAY           50   /* property-is-not-an-array */
 #define REJECT_UNRECOGNIZED_SERVICE 9
+#define ABORT_SEGMENTATION_NOT_SUPPORTED 4
 
 #define OPENING_TAG(n) (uint8_t)(((n) << 4) | 0x0E)
 #define CLOSING_TAG(n) (uint8_t)(((n) << 4) | 0x0F)
@@ -99,6 +106,7 @@
 /* encode_object_property return codes (<0). */
 #define EP_UNKNOWN_PROPERTY (-1)
 #define EP_INVALID_INDEX    (-2)
+#define EP_NOT_ARRAY        (-3)   /* array index given for a non-array property */
 
 /* ---- object-class helpers ------------------------------------------------ */
 static bool is_analog(uint16_t t)
@@ -109,6 +117,9 @@ static bool is_multistate(uint16_t t)
 { return t == BACNET_OBJ_MULTISTATE_INPUT || t == BACNET_OBJ_MULTISTATE_OUTPUT || t == BACNET_OBJ_MULTISTATE_VALUE; }
 static bool is_commandable(uint16_t t)
 { return t == BACNET_OBJ_ANALOG_OUTPUT || t == BACNET_OBJ_BINARY_OUTPUT || t == BACNET_OBJ_MULTISTATE_OUTPUT; }
+/* Polarity is a property of Binary Input / Binary Output only — NOT Binary Value. */
+static bool has_polarity(uint16_t t)
+{ return t == BACNET_OBJ_BINARY_INPUT || t == BACNET_OBJ_BINARY_OUTPUT; }
 
 /* Encode a Present_Value / priority element by object class from a float. */
 static int encode_pv(uint8_t *v, uint16_t t, float val)
@@ -137,6 +148,15 @@ static int error_pdu(uint8_t *out, uint8_t svc, uint8_t invoke, uint32_t ec, uin
     return n;
 }
 
+/* Abort-PDU. The SRV (server) bit (0x01) is set because we are the responder. */
+static int abort_pdu(uint8_t *out, uint8_t invoke, uint8_t reason)
+{
+    out[0] = (uint8_t)(PDU_ABORT | 0x01);
+    out[1] = invoke;
+    out[2] = reason;
+    return 3;
+}
+
 static void set_bit(uint8_t *octets, int idx) { octets[idx / 8] |= (uint8_t)(0x80 >> (idx % 8)); }
 
 /* ---- property list ------------------------------------------------------- */
@@ -148,7 +168,10 @@ static int property_list_ids(uint16_t otype, bool is_device, uint32_t *ids)
             PROP_SYSTEM_STATUS, PROP_VENDOR_NAME, PROP_VENDOR_ID, PROP_MODEL_NAME,
             PROP_FIRMWARE_REV, PROP_APP_SW_VERSION, PROP_PROTOCOL_VERSION, PROP_PROTOCOL_REV,
             PROP_PROTO_SERVICES, PROP_PROTO_OBJ_TYPES, PROP_OBJECT_LIST, PROP_MAX_APDU,
-            PROP_SEGMENTATION, PROP_APDU_TIMEOUT, PROP_APDU_RETRIES, PROP_DATABASE_REV };
+            PROP_SEGMENTATION, PROP_APDU_TIMEOUT, PROP_APDU_RETRIES, PROP_DATABASE_REV,
+            PROP_DEVICE_ADDR_BIND,                      /* required */
+            PROP_LOCAL_DATE, PROP_LOCAL_TIME,           /* DM-TS-B */
+            PROP_UTC_OFFSET, PROP_DAYLIGHT_SAVINGS };   /* DM-UTC-B */
         memcpy(ids, L, sizeof L); return (int)(sizeof L / sizeof L[0]);
     }
     int n = 0;
@@ -157,7 +180,7 @@ static int property_list_ids(uint16_t otype, bool is_device, uint32_t *ids)
     ids[n++] = PROP_EVENT_STATE;
     ids[n++] = PROP_OUT_OF_SERVICE;
     if (is_analog(otype))     ids[n++] = PROP_UNITS;
-    if (is_binary(otype))     ids[n++] = PROP_POLARITY;
+    if (has_polarity(otype))  ids[n++] = PROP_POLARITY;
     if (is_multistate(otype)) ids[n++] = PROP_NUMBER_OF_STATES;
     if (is_commandable(otype)) { ids[n++] = PROP_PRIORITY_ARRAY; ids[n++] = PROP_RELINQUISH_DEF; }
     return n;
@@ -172,6 +195,24 @@ static int all_property_ids(uint16_t otype, bool is_device, uint32_t *ids)
     n += property_list_ids(otype, is_device, ids + n);
     ids[n++] = PROP_PROPERTY_LIST;
     return n;
+}
+
+/* Is this property an array on this object (so an array index is meaningful)? */
+static bool is_array_property(uint32_t propid, bool is_device, uint16_t otype)
+{
+    if (propid == PROP_PROPERTY_LIST) return true;
+    if (propid == PROP_OBJECT_LIST && is_device) return true;
+    if (propid == PROP_PRIORITY_ARRAY && is_commandable(otype)) return true;
+    return false;
+}
+
+/* Does `propid` exist on this object (used to pick unknown-property vs denied)? */
+static bool prop_in_object(uint16_t otype, bool is_device, uint32_t propid)
+{
+    uint32_t ids[32];
+    int m = all_property_ids(otype, is_device, ids);
+    for (int i = 0; i < m; ++i) if (ids[i] == propid) return true;
+    return false;
 }
 
 /* Encode an array property element-or-whole per the (optional) array index. */
@@ -239,6 +280,25 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
         case PROP_DATABASE_REV:    return bacnet_encode_unsigned(v, 1);
         case PROP_APDU_TIMEOUT:    return bacnet_encode_unsigned(v, 3000);
         case PROP_APDU_RETRIES:    return bacnet_encode_unsigned(v, 3);
+        case PROP_DEVICE_ADDR_BIND: return 0;     /* Device_Address_Binding: empty list */
+        case PROP_UTC_OFFSET:      return bacnet_encode_signed(v, 0);
+        case PROP_DAYLIGHT_SAVINGS:return bacnet_encode_boolean(v, false);
+        case PROP_LOCAL_DATE: {
+            uint8_t yb = 0xFF, mo = 0xFF, d = 0xFF, dow = 0xFF;   /* unspecified */
+            bacnet_date_t dt; bacnet_time_t tt;
+            if (dev->clock_get && dev->clock_get(&dt, &tt)) {
+                yb = (uint8_t)(dt.year - 1900); mo = dt.month; d = dt.day; dow = dt.weekday;
+            }
+            return bacnet_encode_date(v, yb, mo, d, dow);
+        }
+        case PROP_LOCAL_TIME: {
+            uint8_t hh = 0xFF, mm = 0xFF, ss = 0xFF, hs = 0xFF;   /* unspecified */
+            bacnet_date_t dt; bacnet_time_t tt;
+            if (dev->clock_get && dev->clock_get(&dt, &tt)) {
+                hh = tt.hour; mm = tt.minute; ss = tt.second; hs = tt.hundredths;
+            }
+            return bacnet_encode_time(v, hh, mm, ss, hs);
+        }
         case PROP_PROTO_SERVICES: {
             uint8_t b[5] = {0};        /* 40-bit BACnetServicesSupported */
             set_bit(b, 12); set_bit(b, 14); set_bit(b, 15);   /* RP / RPM / WP */
@@ -267,7 +327,7 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
             return encode_id_array(v, elems, n, 1 /*objid*/, arrayidx);
         }
         case PROP_PROPERTY_LIST: {
-            uint32_t ids[24]; int n = property_list_ids(0, true, ids);
+            uint32_t ids[32]; int n = property_list_ids(0, true, ids);
             return encode_id_array(v, ids, n, 0, arrayidx);
         }
         default: return EP_UNKNOWN_PROPERTY;
@@ -299,7 +359,7 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
         if (!is_multistate(otype)) return EP_UNKNOWN_PROPERTY;
         return bacnet_encode_unsigned(v, num_states);
     case PROP_POLARITY:
-        if (!is_binary(otype)) return EP_UNKNOWN_PROPERTY;
+        if (!has_polarity(otype)) return EP_UNKNOWN_PROPERTY;
         return bacnet_encode_enumerated(v, 0 /* normal */);
     case PROP_PRIORITY_ARRAY:
         if (!is_commandable(otype)) return EP_UNKNOWN_PROPERTY;
@@ -311,7 +371,7 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
         return encode_pv(v, otype, rd);
     }
     case PROP_PROPERTY_LIST: {
-        uint32_t ids[24]; int n = property_list_ids(otype, false, ids);
+        uint32_t ids[32]; int n = property_list_ids(otype, false, ids);
         return encode_id_array(v, ids, n, 0, arrayidx);
     }
     default: return EP_UNKNOWN_PROPERTY;
@@ -374,10 +434,13 @@ static int handle_read_property(const uint8_t *p, int rem, uint8_t invoke,
         return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_UNKNOWN_PROPERTY);
     if (vn == EP_INVALID_INDEX)
         return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_INVALID_ARRAY_INDEX);
+    if (arrayidx >= 0 && !is_array_property(propid, is_device, otype))
+        return error_pdu(out, SVC_READ_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_NOT_ARRAY);
 
     int n = read_prop_ack_header(out, invoke, otype, oinst, propid, arrayidx);
     n += bacnet_encode_opening_tag(out + n, 3);
-    if ((uint16_t)(n + vn + 1) > out_cap) return 0;
+    if ((uint16_t)(n + vn + 1) > out_cap)           /* response won't fit, no segmentation */
+        return abort_pdu(out, invoke, ABORT_SEGMENTATION_NOT_SUPPORTED);
     memcpy(out + n, v, vn); n += vn;
     n += bacnet_encode_closing_tag(out + n, 3);
     return n;
@@ -394,8 +457,13 @@ static int rpm_emit_one(uint8_t *out, int n, uint16_t out_cap, uint16_t otype,
     if (arrayidx >= 0) n += bacnet_encode_context_unsigned(out + n, 3, (uint32_t)arrayidx);
 
     uint8_t v[512];
-    int vn = known ? encode_object_property(v, otype, oinst, propid, arrayidx, is_device, dev, io)
-                   : EP_UNKNOWN_PROPERTY;
+    int vn;
+    if (!known)
+        vn = EP_UNKNOWN_PROPERTY;                 /* mapped to unknown-object below */
+    else if (arrayidx >= 0 && !is_array_property(propid, is_device, otype))
+        vn = EP_NOT_ARRAY;
+    else
+        vn = encode_object_property(v, otype, oinst, propid, arrayidx, is_device, dev, io);
     if (vn >= 0) {
         if ((uint16_t)(n + vn + 2) > out_cap) return -1;
         n += bacnet_encode_opening_tag(out + n, 4);
@@ -404,7 +472,8 @@ static int rpm_emit_one(uint8_t *out, int n, uint16_t out_cap, uint16_t otype,
     } else {
         uint32_t ec = known ? ECLASS_PROPERTY : ECLASS_OBJECT;
         uint32_t co = !known ? ECODE_UNKNOWN_OBJECT
-                     : (vn == EP_INVALID_INDEX ? ECODE_INVALID_ARRAY_INDEX : ECODE_UNKNOWN_PROPERTY);
+                     : (vn == EP_INVALID_INDEX ? ECODE_INVALID_ARRAY_INDEX
+                     : (vn == EP_NOT_ARRAY     ? ECODE_NOT_ARRAY : ECODE_UNKNOWN_PROPERTY));
         if ((uint16_t)(n + 8) > out_cap) return -1;
         n += bacnet_encode_opening_tag(out + n, 5);
         n += bacnet_encode_enumerated(out + n, ec);
@@ -455,19 +524,19 @@ static int handle_read_property_multiple(const uint8_t *p, int rem, uint8_t invo
             }
 
             if (known && (propid == PROP_ALL || propid == PROP_REQUIRED)) {
-                uint32_t ids[24];
+                uint32_t ids[32];
                 int m = all_property_ids(otype, is_device, ids);
                 for (int k = 0; k < m; ++k) {
                     n = rpm_emit_one(out, n, out_cap, otype, oinst, ids[k], -1,
                                      is_device, known, dev, io);
-                    if (n < 0) return 0;
+                    if (n < 0) return abort_pdu(out, invoke, ABORT_SEGMENTATION_NOT_SUPPORTED);
                 }
             } else if (known && propid == PROP_OPTIONAL) {
                 /* no optional properties implemented -> empty result set */
             } else {
                 n = rpm_emit_one(out, n, out_cap, otype, oinst, propid, arrayidx,
                                  is_device, known, dev, io);
-                if (n < 0) return 0;
+                if (n < 0) return abort_pdu(out, invoke, ABORT_SEGMENTATION_NOT_SUPPORTED);
             }
         }
         if (rem < 1) return 0;
@@ -540,14 +609,23 @@ static int handle_write_property(const uint8_t *p, int rem, uint8_t invoke,
         return n;
     }
 
-    if (propid != PROP_PRESENT_VALUE)
-        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
+    if (propid != PROP_PRESENT_VALUE) {
+        /* known-but-read-only -> write-access-denied; otherwise unknown-property. */
+        uint32_t co = prop_in_object(otype, false, propid)
+                    ? ECODE_WRITE_ACCESS_DENIED : ECODE_UNKNOWN_PROPERTY;
+        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, co);
+    }
 
     float value = 0.0f; bool is_null; uint8_t priority;
     int dv = decode_write_value(p, rem, &value, &is_null, &priority);
     if (dv == -2)
         return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_INVALID_DATA_TYPE);
     if (dv < 0) return 0;
+
+    /* Priority 6 is reserved by the standard (minimum on/off time) and not
+     * supported here -> reject a write (or relinquish) to it. */
+    if (is_commandable(otype) && priority == 6)
+        return error_pdu(out, SVC_WRITE_PROPERTY, invoke, ECLASS_PROPERTY, ECODE_WRITE_ACCESS_DENIED);
 
     int r;
     if (is_commandable(otype)) {
@@ -601,6 +679,30 @@ static int handle_rd(const uint8_t *p, int rem, uint8_t invoke,
         return n;
     }
     return error_pdu(out, SVC_RD, invoke, ECLASS_DEVICE, ECODE_OPT_NOT_SUPPORTED);
+}
+
+/* TimeSynchronization / UTCTimeSynchronization (unconfirmed, no reply): decode
+ * the application-tagged Date + Time and hand them to the device clock. A short
+ * or malformed payload (e.g. an empty TimeSync probe) is ignored. */
+static void handle_time_sync(const uint8_t *p, int rem,
+                             const bacnet_device_info_t *dev, bool utc)
+{
+    if (!dev->clock_set) return;
+    uint8_t tn; bool ctx; uint32_t lvt;
+    int c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || ctx || tn != BACNET_TAG_DATE || lvt != 4) return;
+    uint8_t yb, mo, d, dow;
+    if (bacnet_decode_date(p + c, rem - c, &yb, &mo, &d, &dow) < 0) return;
+    p += c + 4; rem -= c + 4;
+
+    c = bacnet_decode_tag(p, rem, &tn, &ctx, &lvt);
+    if (c <= 0 || ctx || tn != BACNET_TAG_TIME || lvt != 4) return;
+    uint8_t hh, mm, ss, hs;
+    if (bacnet_decode_time(p + c, rem - c, &hh, &mm, &ss, &hs) < 0) return;
+
+    bacnet_date_t date = { .year = (uint16_t)(1900 + yb), .month = mo, .day = d, .weekday = dow };
+    bacnet_time_t time = { .hour = hh, .minute = mm, .second = ss, .hundredths = hs };
+    dev->clock_set(&date, &time, utc);
 }
 
 /* Compare an object name to a BACnet char-string body (chars, no encoding octet). */
@@ -734,17 +836,18 @@ int bacnet_apdu_process(const uint8_t *apdu, uint16_t len,
             if (comms != BACNET_COMMS_ENABLED) return 0;    /* I-Have is initiation */
             return handle_who_has(apdu + 2, len - 2, dev, io, out, out_cap);
         }
-        /* TimeSync / UTCTimeSync: DM-TS-B / DM-UTC-B receiver — accept, no reply. */
+        /* TimeSync / UTCTimeSync: DM-TS-B / DM-UTC-B receiver — set the clock,
+         * no reply. (Accepted regardless of comms state; it neither replies nor
+         * initiates.) */
+        if (svc == SVC_TIME_SYNC)     handle_time_sync(apdu + 2, len - 2, dev, false);
+        else if (svc == SVC_UTC_TIME_SYNC) handle_time_sync(apdu + 2, len - 2, dev, true);
         return 0;
     }
 
     if (pdu == PDU_CONFIRMED) {
         if (len < 4) return 0;
-        if (apdu[0] & 0x08) {                          /* segmented request: unsupported */
-            int n = 0; out[n++] = PDU_ABORT; out[n++] = apdu[2];
-            out[n++] = 4 /* segmentation-not-supported */;
-            return n;
-        }
+        if (apdu[0] & 0x08)                            /* segmented request: unsupported */
+            return abort_pdu(out, apdu[2], ABORT_SEGMENTATION_NOT_SUPPORTED);
         uint8_t invoke = apdu[2], svc = apdu[3];
         const uint8_t *p = apdu + 4; int rem = len - 4;
         /* communication disabled: answer only DCC / ReinitializeDevice */

@@ -13,6 +13,8 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include <string.h>
+#include <time.h>
+#include <sys/time.h>
 
 #include "lwip/sockets.h"
 
@@ -33,6 +35,50 @@ static bacnet_runtime_t s_rt;             /* DCC comms state + reinit request */
 static int       s_sock = -1;
 static uint16_t  s_port;
 static uint32_t  s_bcast_addr;       /* network-order IPv4 broadcast of our subnet */
+
+/* ---- real-time clock (DM-TS-B / DM-UTC-B) --------------------------------- */
+/* days since 1970-01-01 for a proleptic-Gregorian Y-M-D (Howard Hinnant). */
+static long days_from_civil(int y, int m, int d)
+{
+    y -= (m <= 2);
+    long era = (y >= 0 ? y : y - 399) / 400;
+    int  yoe = (int)(y - era * 400);
+    int  doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* Apply a received TimeSync/UTCTimeSync to the system clock. UTC_Offset is 0
+ * and DST is not observed, so local and UTC are handled identically. */
+static void clock_set_cb(const bacnet_date_t *d, const bacnet_time_t *t, bool utc)
+{
+    if (!d || !t) return;
+    if (d->month < 1 || d->month > 12 || d->day < 1 || d->day > 31 ||
+        t->hour > 23 || t->minute > 59 || t->second > 59) return;   /* wildcard / invalid */
+    long days  = days_from_civil((int)d->year, d->month, d->day);
+    long epoch = days * 86400L + (long)t->hour * 3600 + (long)t->minute * 60 + t->second;
+    struct timeval tv = { .tv_sec = (time_t)epoch,
+                          .tv_usec = (suseconds_t)(t->hundredths * 10000) };
+    settimeofday(&tv, NULL);
+    ESP_LOGI(TAG, "clock set %04u-%02u-%02u %02u:%02u:%02u (%s)",
+             d->year, d->month, d->day, t->hour, t->minute, t->second, utc ? "UTC" : "local");
+}
+
+/* Current local date/time; false until the clock has been synchronised. */
+static bool clock_get_cb(bacnet_date_t *d, bacnet_time_t *t)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (tv.tv_sec < 100000000) return false;        /* never synced -> unspecified */
+    time_t s = (time_t)tv.tv_sec;
+    struct tm tmv;
+    gmtime_r(&s, &tmv);
+    if (d) { d->year = (uint16_t)(tmv.tm_year + 1900); d->month = (uint8_t)(tmv.tm_mon + 1);
+             d->day = (uint8_t)tmv.tm_mday; d->weekday = (uint8_t)(tmv.tm_wday == 0 ? 7 : tmv.tm_wday); }
+    if (t) { t->hour = (uint8_t)tmv.tm_hour; t->minute = (uint8_t)tmv.tm_min;
+             t->second = (uint8_t)tmv.tm_sec; t->hundredths = (uint8_t)(tv.tv_usec / 10000); }
+    return true;
+}
 
 /* ---- Wi-Fi ---------------------------------------------------------------- */
 
@@ -199,6 +245,8 @@ int bacnet_ip_start(const bacnet_ip_config_t *cfg)
     s_dev.vendor_id       = cfg->vendor_id;
     s_dev.max_apdu        = 1476;
     s_dev.segmentation    = BACNET_SEGMENTATION_NONE;
+    s_dev.clock_set       = clock_set_cb;      /* DM-TS-B / DM-UTC-B */
+    s_dev.clock_get       = clock_get_cb;
     s_port                = cfg->udp_port ? cfg->udp_port : 47808;
 
     bacnet_objects_init();              /* 36-object store (simulated backing) */

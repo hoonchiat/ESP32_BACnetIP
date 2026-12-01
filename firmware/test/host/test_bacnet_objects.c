@@ -118,6 +118,19 @@ int main(void)
     n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n > 0 && resp[0] == 0x50, "RP unknown object -> Error");
 
+    /* Device_Address_Binding (required) present -> Complex-ACK (empty list) */
+    n = rp(out, 16, BACNET_OBJ_DEVICE, 260001, 30, -1);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
+    CHECK(n > 0 && resp[0] == 0x30, "RP Device_Address_Binding present (empty list)");
+
+    /* Polarity is a BI/BO property only: BV must NOT expose it */
+    n = rp(out, 17, BACNET_OBJ_BINARY_VALUE, 0, 84, -1);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
+    CHECK(n > 0 && resp[0] == 0x50, "RP BV-0 Polarity -> Error (not a BV property)");
+    n = rp(out, 18, BACNET_OBJ_BINARY_INPUT, 0, 84, -1);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
+    CHECK(n > 0 && resp[0] == 0x30, "RP BI-0 Polarity present");
+
     /* ---- WriteProperty (value) ---- */
     uint8_t wp[48]; int m = 0;
     wp[m++] = 0x00; wp[m++] = 0x05; wp[m++] = 6; wp[m++] = 15;
@@ -168,6 +181,53 @@ int main(void)
     wp[m++] = 0x3E; m += bacnet_encode_enumerated(wp + m, 1); wp[m++] = 0x3F;
     n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
     CHECK(n > 0 && resp[0] == 0x50, "WP BI-0 (read-only) -> Error");
+
+    /* ---- moderate conformance fixes ---- */
+
+    /* priority 6 is reserved -> write rejected */
+    m = 0;
+    wp[m++] = 0x00; wp[m++] = 0x05; wp[m++] = 30; wp[m++] = 15;
+    m += ctx_objid(wp + m, 0, BACNET_OBJ_ANALOG_OUTPUT, 0);
+    m += bacnet_encode_context_unsigned(wp + m, 1, 85);
+    wp[m++] = 0x3E; m += bacnet_encode_real(wp + m, 10.0f); wp[m++] = 0x3F;
+    m += bacnet_encode_context_unsigned(wp + m, 4, 6);          /* reserved priority */
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
+    CHECK(n > 0 && resp[0] == 0x50, "WP AO-0 @prio6 -> Error (reserved priority)");
+
+    /* oversized response with no segmentation -> Abort, with the SRV bit set */
+    n = rp(out, 31, BACNET_OBJ_DEVICE, 260001, 76, -1);         /* Object_List, whole */
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, 20 /* tiny APDU cap */);
+    CHECK(n == 3 && resp[0] == 0x71 && resp[2] == 4,
+          "oversized RP -> Abort(seg-not-supported), SRV bit set");
+
+    /* array index on a scalar property -> Error property-is-not-an-array (50) */
+    n = rp(out, 32, BACNET_OBJ_ANALOG_INPUT, 0, 85, 1);
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
+    uint8_t want_na[] = { 0x91, 0x32 };                         /* enumerated 50 */
+    CHECK(n > 0 && resp[0] == 0x50 && contains(resp, n, want_na, 2),
+          "RP scalar w/ array index -> Error 50 (not-an-array)");
+
+    /* write to an unknown property -> unknown-property (32), not write-denied */
+    m = 0;
+    wp[m++] = 0x00; wp[m++] = 0x05; wp[m++] = 33; wp[m++] = 15;
+    m += ctx_objid(wp + m, 0, BACNET_OBJ_ANALOG_VALUE, 0);
+    m += bacnet_encode_context_unsigned(wp + m, 1, 999);
+    wp[m++] = 0x3E; m += bacnet_encode_real(wp + m, 1.0f); wp[m++] = 0x3F;
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
+    uint8_t want_unk[] = { 0x91, 0x20 };                        /* enumerated 32 */
+    CHECK(n > 0 && resp[0] == 0x50 && contains(resp, n, want_unk, 2),
+          "WP unknown property -> unknown-property");
+
+    /* write to a known read-only property -> write-access-denied (40) */
+    m = 0;
+    wp[m++] = 0x00; wp[m++] = 0x05; wp[m++] = 34; wp[m++] = 15;
+    m += ctx_objid(wp + m, 0, BACNET_OBJ_ANALOG_VALUE, 0);
+    m += bacnet_encode_context_unsigned(wp + m, 1, 77);         /* Object_Name (read-only) */
+    wp[m++] = 0x3E; m += bacnet_encode_character_string(wp + m, 16, "X"); wp[m++] = 0x3F;
+    n = bacnet_apdu_process(wp, (uint16_t)m, &DEV, io, NULL, resp, sizeof resp);
+    uint8_t want_den[] = { 0x91, 0x28 };                        /* enumerated 40 */
+    CHECK(n > 0 && resp[0] == 0x50 && contains(resp, n, want_den, 2),
+          "WP known read-only property -> write-access-denied");
 
     /* ---- ReadPropertyMultiple (Device Protocol_Revision) ---- */
     uint8_t rpm[32]; m = 0;
