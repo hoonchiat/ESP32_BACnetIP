@@ -35,6 +35,7 @@ typedef struct {
 
 static obj_t g_objs[N_OBJS];
 static bool  g_ready;
+static bacnet_output_observer_t g_output_observer;   /* firmware hardware hook */
 
 static bool cls_analog(uint16_t t)
 { return t == BACNET_OBJ_ANALOG_INPUT || t == BACNET_OBJ_ANALOG_OUTPUT || t == BACNET_OBJ_ANALOG_VALUE; }
@@ -48,6 +49,19 @@ static bool cls_input(uint16_t t)
 { return t == BACNET_OBJ_ANALOG_INPUT || t == BACNET_OBJ_BINARY_INPUT || t == BACNET_OBJ_MULTISTATE_INPUT; }
 static bool cls_value(uint16_t t)
 { return t == BACNET_OBJ_ANALOG_VALUE || t == BACNET_OBJ_BINARY_VALUE || t == BACNET_OBJ_MULTISTATE_VALUE; }
+
+/* Notify the firmware layer that an output's effective value was refreshed.
+ * o->pv holds the resolved effective value for outputs (see effective()). */
+static void notify_output(const obj_t *o)
+{
+    if (g_output_observer && cls_output(o->type))
+        g_output_observer(o->type, o->inst, o->pv);
+}
+
+void bacnet_objects_set_output_observer(bacnet_output_observer_t cb)
+{
+    g_output_observer = cb;
+}
 
 static const char *type_abbr(uint16_t t)
 {
@@ -206,6 +220,7 @@ static int io_set_priority(uint16_t type, uint32_t inst, float val, uint8_t prio
         o->prio_null[prio - 1] = false;
     }
     o->pv = effective(o);                           /* refresh cache */
+    notify_output(o);                               /* drive hardware (LED, ...) */
     return 0;
 }
 
@@ -225,7 +240,7 @@ void bacnet_objects_sim_set(uint16_t type, uint32_t inst, float value)
 {
     obj_t *o = find(type, inst);
     if (!o) return;
-    if (cls_output(type)) { o->relinquish_default = value; o->pv = effective(o); }
+    if (cls_output(type)) { o->relinquish_default = value; o->pv = effective(o); notify_output(o); }
     else                  { o->pv = value; }
     o->valid = true;
 }

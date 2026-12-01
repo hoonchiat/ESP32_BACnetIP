@@ -39,6 +39,14 @@ void bacnet_objects_sim_set(uint16_t type, uint32_t instance, float value);
  * Returns false for an unknown object. */
 bool bacnet_objects_effective(uint16_t type, uint32_t instance, float *out);
 
+/* Output-change observer: invoked whenever an output object (AO/BO/MSO) is
+ * commanded and its effective Present_Value is refreshed, so firmware can drive
+ * real hardware from a commandable point. The pure core stays hardware-
+ * agnostic; the ESP/firmware layer registers the callback. Pass NULL to clear.
+ * `effective` is the resolved Present_Value after priority arbitration. */
+typedef void (*bacnet_output_observer_t)(uint16_t type, uint32_t instance, float effective);
+void bacnet_objects_set_output_observer(bacnet_output_observer_t cb);
+
 #ifdef __cplusplus
 }
 #endif
