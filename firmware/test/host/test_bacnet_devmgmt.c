@@ -11,9 +11,17 @@
 static int fails = 0;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); fails++; } } while (0)
 
+/* Stub real-time clock so TimeSync / Local_Time can be exercised on the host. */
+static bacnet_date_t g_clk_d; static bacnet_time_t g_clk_t; static bool g_clk_set;
+static void stub_clock_set(const bacnet_date_t *d, const bacnet_time_t *t, bool utc)
+{ (void)utc; g_clk_d = *d; g_clk_t = *t; g_clk_set = true; }
+static bool stub_clock_get(bacnet_date_t *d, bacnet_time_t *t)
+{ if (!g_clk_set) return false; if (d) *d = g_clk_d; if (t) *t = g_clk_t; return true; }
+
 static const bacnet_device_info_t DEV = {
     .device_instance = 260001, .device_name = "ESP32-BACnetIP",
     .vendor_id = 0, .max_apdu = 1476, .segmentation = BACNET_SEGMENTATION_NONE,
+    .clock_set = stub_clock_set, .clock_get = stub_clock_get,
 };
 
 static int ctx_objid(uint8_t *b, uint8_t tag, uint16_t type, uint32_t inst)
@@ -125,10 +133,30 @@ int main(void)
     n = bacnet_apdu_process(wh, (uint16_t)m, &DEV, io, &rt, out, sizeof out);
     CHECK(n == 0, "Who-Has unknown name -> no I-Have");
 
-    /* ---- TimeSync accepted, no reply ---- */
+    /* ---- TimeSync (empty probe) accepted, no reply, clock untouched ---- */
     uint8_t ts[8] = { 0x10, 6 /* timeSync */ };
     n = bacnet_apdu_process(ts, 2, &DEV, io, &rt, out, sizeof out);
-    CHECK(n == 0, "TimeSync accepted, no reply");
+    CHECK(n == 0 && !g_clk_set, "empty TimeSync accepted, no reply, no clock change");
+
+    /* ---- TimeSync with Date+Time sets the clock (DM-TS-B) ---- */
+    uint8_t ts2[16]; m = 0;
+    ts2[m++] = 0x10; ts2[m++] = 6;                               /* unconfirmed TimeSync */
+    ts2[m++] = 0xA4; ts2[m++] = 124; ts2[m++] = 1; ts2[m++] = 15; ts2[m++] = 0xFF; /* Date 2024-01-15 */
+    ts2[m++] = 0xB4; ts2[m++] = 10; ts2[m++] = 30; ts2[m++] = 0; ts2[m++] = 0;      /* Time 10:30:00.00 */
+    n = bacnet_apdu_process(ts2, (uint16_t)m, &DEV, io, &rt, out, sizeof out);
+    CHECK(n == 0 && g_clk_set && g_clk_d.year == 2024 && g_clk_d.month == 1 &&
+          g_clk_d.day == 15 && g_clk_t.hour == 10 && g_clk_t.minute == 30,
+          "TimeSync payload sets the device clock");
+
+    /* Local_Time now reflects the sync (Complex-ACK carrying TIME 10:30:00) */
+    m = 0;
+    rp[m++] = 0x00; rp[m++] = 0x05; rp[m++] = 21; rp[m++] = 12;
+    m += ctx_objid(rp + m, 0, BACNET_OBJ_DEVICE, 260001);
+    m += bacnet_encode_context_unsigned(rp + m, 1, 57);         /* Local_Time */
+    n = bacnet_apdu_process(rp, (uint16_t)m, &DEV, io, &rt, resp, sizeof resp);
+    uint8_t want_time[] = { 0x3E, 0xB4, 0x0A, 0x1E, 0x00 };      /* [3] TIME hh=10 mm=30 ss=0 */
+    CHECK(n > 0 && resp[0] == 0x30 && contains(resp, n, want_time, 5),
+          "RP Device Local_Time reflects the sync");
 
     /* ---- Protocol_Services_Supported advertises DCC/RD/Who-Has/TimeSync ---- */
     m = 0;

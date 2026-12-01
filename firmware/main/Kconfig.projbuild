@@ -34,4 +34,44 @@ menu "ESP32_BACnetIP"
         string "Wi-Fi password"
         default ""
 
+    config BACNET_LED_GPIO
+        int "Onboard RGB LED (WS2812) GPIO"
+        range 0 30
+        default 8
+        help
+            GPIO wired to the onboard addressable RGB LED. GPIO8 on the
+            ESP32-C6-DevKitC-1 and most C6 SuperMini boards.
+
+    config BACNET_LED_AO_INSTANCE
+        int "Analog Output instance that drives the LED"
+        range 0 3
+        default 0
+        help
+            The AO object (0..3) whose Present_Value sets the LED colour.
+            Hue sweep: Present_Value 0..100 maps to the full colour wheel
+            (0 = red, ~33 = green, ~66 = blue).
+
+    config BACNET_BUTTON_GPIO
+        int "Onboard BOOT button GPIO"
+        range 0 30
+        default 9
+        help
+            GPIO wired to the BOOT button (active low). GPIO9 on the
+            ESP32-C6-DevKitC-1 and most C6 SuperMini boards.
+
+    config BACNET_BUTTON_BI_INSTANCE
+        int "Binary Input instance for the button state"
+        range 0 3
+        default 0
+        help
+            The BI object (0..3) whose Present_Value tracks the button:
+            1 = pressed, 0 = released.
+
+    config BACNET_BUTTON_AI_INSTANCE
+        int "Analog Input instance for the press counter"
+        range 0 3
+        default 0
+        help
+            The AI object (0..3) whose Present_Value counts button presses.
+
 endmenu

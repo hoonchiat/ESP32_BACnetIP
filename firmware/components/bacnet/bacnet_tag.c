@@ -54,6 +54,39 @@ int bacnet_encode_enumerated(uint8_t *buf, uint32_t value)
     return t + put_uint_be(buf + t, value, n);
 }
 
+/* minimal 2's-complement byte length of a signed value (>=1) */
+static int sint_len(int32_t v)
+{
+    if (v >= -128 && v <= 127) return 1;
+    if (v >= -32768 && v <= 32767) return 2;
+    if (v >= -8388608 && v <= 8388607) return 3;
+    return 4;
+}
+
+int bacnet_encode_signed(uint8_t *buf, int32_t value)
+{
+    int n = sint_len(value);
+    int t = encode_tag(buf, BACNET_TAG_SIGNED_INT, false, (uint32_t)n);
+    for (int i = 0; i < n; ++i) buf[t + i] = (uint8_t)((uint32_t)value >> (8 * (n - 1 - i)));
+    return t + n;
+}
+
+int bacnet_encode_date(uint8_t *buf, uint8_t year_minus_1900, uint8_t month,
+                       uint8_t day, uint8_t day_of_week)
+{
+    int t = encode_tag(buf, BACNET_TAG_DATE, false, 4);
+    buf[t] = year_minus_1900; buf[t + 1] = month; buf[t + 2] = day; buf[t + 3] = day_of_week;
+    return t + 4;
+}
+
+int bacnet_encode_time(uint8_t *buf, uint8_t hour, uint8_t minute,
+                       uint8_t second, uint8_t hundredths)
+{
+    int t = encode_tag(buf, BACNET_TAG_TIME, false, 4);
+    buf[t] = hour; buf[t + 1] = minute; buf[t + 2] = second; buf[t + 3] = hundredths;
+    return t + 4;
+}
+
 int bacnet_encode_real(uint8_t *buf, float value)
 {
     uint32_t bits;
@@ -197,5 +230,27 @@ int bacnet_decode_object_id(const uint8_t *buf, size_t len,
                  ((uint32_t)buf[2] << 8) | (uint32_t)buf[3];
     if (object_type) *object_type = (uint16_t)((v >> 22) & 0x3FF);
     if (instance) *instance = v & 0x3FFFFF;
+    return 4;
+}
+
+int bacnet_decode_date(const uint8_t *buf, size_t len, uint8_t *year_minus_1900,
+                       uint8_t *month, uint8_t *day, uint8_t *day_of_week)
+{
+    if (len < 4) return -1;
+    if (year_minus_1900) *year_minus_1900 = buf[0];
+    if (month) *month = buf[1];
+    if (day) *day = buf[2];
+    if (day_of_week) *day_of_week = buf[3];
+    return 4;
+}
+
+int bacnet_decode_time(const uint8_t *buf, size_t len, uint8_t *hour,
+                       uint8_t *minute, uint8_t *second, uint8_t *hundredths)
+{
+    if (len < 4) return -1;
+    if (hour) *hour = buf[0];
+    if (minute) *minute = buf[1];
+    if (second) *second = buf[2];
+    if (hundredths) *hundredths = buf[3];
     return 4;
 }

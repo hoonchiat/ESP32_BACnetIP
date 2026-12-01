@@ -34,8 +34,16 @@ enum {
 
 /* ---- application-tagged encoders (return bytes written) ------------------ */
 int bacnet_encode_unsigned(uint8_t *buf, uint32_t value);
+int bacnet_encode_signed(uint8_t *buf, int32_t value);
 int bacnet_encode_enumerated(uint8_t *buf, uint32_t value);
 int bacnet_encode_real(uint8_t *buf, float value);
+/* BACnet Date / Time (clause 20.2.12/20.2.13). Octets are raw on the wire:
+ * Date = {year-1900, month 1..12, day 1..31, day-of-week 1(Mon)..7(Sun)},
+ * Time = {hour, minute, second, hundredths}; 0xFF in any octet = unspecified. */
+int bacnet_encode_date(uint8_t *buf, uint8_t year_minus_1900, uint8_t month,
+                       uint8_t day, uint8_t day_of_week);
+int bacnet_encode_time(uint8_t *buf, uint8_t hour, uint8_t minute,
+                       uint8_t second, uint8_t hundredths);
 int bacnet_encode_object_id(uint8_t *buf, uint16_t object_type, uint32_t instance);
 int bacnet_encode_character_string(uint8_t *buf, size_t cap, const char *s);
 /* BACnet Status_Flags: {in-alarm, fault, overridden, out-of-service}. */
@@ -61,6 +69,11 @@ int bacnet_decode_enumerated(const uint8_t *buf, size_t len, uint32_t lvt, uint3
 int bacnet_decode_real(const uint8_t *buf, size_t len, float *value);
 int bacnet_decode_object_id(const uint8_t *buf, size_t len,
                             uint16_t *object_type, uint32_t *instance);
+/* Decode the 4 value octets of a Date / Time (the tag is read by the caller). */
+int bacnet_decode_date(const uint8_t *buf, size_t len, uint8_t *year_minus_1900,
+                       uint8_t *month, uint8_t *day, uint8_t *day_of_week);
+int bacnet_decode_time(const uint8_t *buf, size_t len, uint8_t *hour,
+                       uint8_t *minute, uint8_t *second, uint8_t *hundredths);
 
 #ifdef __cplusplus
 }

@@ -80,6 +80,12 @@ enum {
     BACNET_OBJ_MULTISTATE_VALUE = 19,
 };
 
+/* Wall-clock date/time for TimeSync and the Device Local_Date/Local_Time
+ * properties. `year` is the full year (e.g. 2026); `weekday` is 1=Mon..7=Sun
+ * (0xFF = unspecified), matching BACnet Date. */
+typedef struct { uint16_t year; uint8_t month, day, weekday; } bacnet_date_t;
+typedef struct { uint8_t hour, minute, second, hundredths; } bacnet_time_t;
+
 /* Device identity. */
 typedef struct {
     uint32_t    device_instance;   /* 0 .. 4194302 */
@@ -87,6 +93,13 @@ typedef struct {
     uint16_t    vendor_id;
     uint16_t    max_apdu;          /* Max_APDU_Length_Accepted, e.g. 1476 */
     uint8_t     segmentation;      /* BACNET_SEGMENTATION_* (NONE for this device) */
+    /* Optional clock hooks (DM-TS-B / DM-UTC-B). Leave NULL on a device with no
+     * real-time clock; Local_Date/Local_Time then read as unspecified (0xFF) and
+     * TimeSync is accepted but has no effect. `clock_set` applies a received
+     * TimeSynchronization (utc=false) or UTCTimeSynchronization (utc=true);
+     * `clock_get` fills the current local date/time, returning false if unset. */
+    void (*clock_set)(const bacnet_date_t *date, const bacnet_time_t *time, bool utc);
+    bool (*clock_get)(bacnet_date_t *date, bacnet_time_t *time);
 } bacnet_device_info_t;
 
 /* DeviceCommunicationControl state, carried across requests (owned by caller).
