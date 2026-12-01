@@ -1,17 +1,20 @@
 # BACnet Protocol Implementation Conformance Statement (PICS)
 
 **Date:** 2026-12-01
-**Vendor Name:** (unregistered — Vendor ID 0, bench/evaluation use)
+**Vendor Name:** DIY Open BAS
+**Vendor Identifier:** 0 (unassigned placeholder — bench/evaluation use)
 **Product Name:** ESP32_BACnetIP
 **Product Model Number:** ESP32-C6
-**Application Software Version:** 0.1.0
-**Firmware Revision:** built on ESP-IDF v5.4.4
+**Application Software Version:** 0.2
+**Firmware Revision:** 0.2 (built on ESP-IDF v5.4.4)
 **BACnet Protocol Revision:** 23
 
-> Format follows ASHRAE Standard 135 Annex A. This statement describes the
+> Format follows ASHRAE Standard 135 Annex A. The identity fields above match
+> the values the Device object reports (Vendor_Name, Model_Name,
+> Firmware_Revision, Application_Software_Version). This statement describes the
 > protocol conformance of the firmware in this repository; it is not a BTL
-> certification. Vendor ID 0 is an unassigned placeholder used for bench
-> testing — set a real ASHRAE-assigned Vendor ID before deployment.
+> certification. Vendor_Identifier 0 is an unassigned placeholder — a real
+> ASHRAE-assigned Vendor ID is required before any certification or deployment.
 
 ## 1. Product Description
 
@@ -108,7 +111,16 @@ non-NULL priority, else `Relinquish_Default`. `Priority_Array` and
 Present_Value datatype by class: REAL (analog), ENUMERATED/BinaryPV (binary,
 0/1), Unsigned (multi-state, 1..`Number_Of_States`, default 4). All objects
 report `Object_Name`, `Object_Type`, `Present_Value`, `Status_Flags`,
-`Out_Of_Service`, and the type-appropriate `Units`/`Number_Of_States`.
+`Event_State`, `Out_Of_Service`, `Property_List`, and the type-appropriate
+`Units` / `Number_Of_States`. `Polarity` is reported by Binary Input/Output
+only (not Binary Value). The `Status_Flags` `overridden` bit is always FALSE
+(no local override function); `fault` tracks the point's validity.
+
+The Device object additionally implements the required `Device_Address_Binding`
+(an empty list — this node initiates no bindings) and, for DM-TS-B / DM-UTC-B,
+`Local_Date`, `Local_Time`, `UTC_Offset` (0) and `Daylight_Savings_Status`
+(FALSE); a received TimeSynchronization / UTCTimeSynchronization sets the
+device clock, which `Local_Date` / `Local_Time` then read back.
 
 ## 6. Data Link Layer Options
 

@@ -346,7 +346,9 @@ static int encode_object_property(uint8_t *v, uint16_t otype, uint32_t oinst,
     case PROP_STATUS_FLAGS: {
         bool valid = true; io->get(otype, oinst, &valid);
         bool oos = io->get_oos && io->get_oos(otype, oinst);
-        return bacnet_encode_status_flags(v, false, !valid, oos, oos);
+        /* overridden is a local physical-override indication (not applicable
+         * here) and is independent of Out_Of_Service -> always FALSE. */
+        return bacnet_encode_status_flags(v, false, !valid, false, oos);
     }
     case PROP_PRESENT_VALUE: {
         bool valid; float val = io->get(otype, oinst, &valid);

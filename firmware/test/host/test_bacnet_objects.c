@@ -229,6 +229,13 @@ int main(void)
     CHECK(n > 0 && resp[0] == 0x50 && contains(resp, n, want_den, 2),
           "WP known read-only property -> write-access-denied");
 
+    /* Status_Flags of an out-of-service point: OOS bit set, overridden clear */
+    n = rp(out, 35, BACNET_OBJ_ANALOG_INPUT, 1, 111, -1);       /* AI-1 is OOS (set above) */
+    n = bacnet_apdu_process(out, (uint16_t)n, &DEV, io, NULL, resp, sizeof resp);
+    off = rp_val_off(resp, n);
+    CHECK(off > 0 && resp[off] == 0x82 && resp[off + 1] == 0x04 && resp[off + 2] == 0x10,
+          "AI-1 Status_Flags: out-of-service set (0x10), overridden clear");
+
     /* ---- ReadPropertyMultiple (Device Protocol_Revision) ---- */
     uint8_t rpm[32]; m = 0;
     rpm[m++] = 0x00; rpm[m++] = 0x05; rpm[m++] = 11; rpm[m++] = 14;
